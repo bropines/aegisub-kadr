@@ -67,6 +67,74 @@ fn stdio_round_trip() {
         res["content"].clone()
     };
     call("project_pull", json!({}), false);
+    let crop = call(
+        "image_region",
+        json!({"x":2,"y":3,"width":6,"height":4,"zoom":3}),
+        false,
+    );
+    let scaled =
+        image::load_from_memory(&STANDARD.decode(crop[1]["data"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!((scaled.width(), scaled.height()), (18, 12));
+    call(
+        "ass_info",
+        json!({"fields":{"Title":"Kadr","PlayResX":1920}}),
+        false,
+    );
+    call(
+        "ass_info",
+        json!({"fields":{"Title":"oops","WrapStyle":5}}),
+        true,
+    );
+    call(
+        "ass_layout",
+        json!({"id":1,"x":100,"y":50,"scale_x":90}),
+        false,
+    );
+    call(
+        "ass_layout",
+        json!({"id":1,"x":101,"y":51,"scale_y":75}),
+        false,
+    );
+    call(
+        "ass_edit",
+        json!({"edits":[{"id":1,"effect":"FX","margin_l":20,"comment":true}]}),
+        false,
+    );
+    call(
+        "ass_block",
+        json!({"x":5,"y":10,"width":120,"height":40,"start_ms":0,"end_ms":600}),
+        false,
+    );
+    call(
+        "ass_block",
+        json!({"id":2,"x":6,"y":11,"width":150,"height":42,"color":"#f01020"}),
+        false,
+    );
+    call(
+        "ass_block",
+        json!({"id":1,"x":6,"y":11,"width":150,"height":42}),
+        true,
+    );
+    call("ass_reorder", json!({"ids":[2,1]}), false);
+    call("ass_reorder", json!({"ids":[2,2]}), true);
+    call("ass_delete", json!({"ids":[2,1]}), true);
+    call("ass_delete", json!({"ids":[1]}), false);
+    call("project_undo", json!({}), false);
+    let page = call("ass_read", json!({}), false);
+    let page: Value = serde_json::from_str(page[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(page["script_info"]["Title"], "Kadr");
+    assert_eq!(page["play_res_x"], 1920);
+    assert!(page["lines"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("150 42"));
+    assert_eq!(page["lines"][1]["comment"], true);
+    assert_eq!(page["lines"][1]["effect"], "FX");
+    let text = page["lines"][1]["text"].as_str().unwrap();
+    assert_eq!(text.matches("KadrLayout").count(), 1);
+    assert!(text.contains(r"\pos(101,51)") && text.ends_with(r"{\i1}Hello\Nworld{\i0}"));
+    call("project_discard", json!({}), false);
     let frames = call("video_frames", json!({}), false);
     let img = frames
         .as_array()

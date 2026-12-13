@@ -50,3 +50,22 @@ macros["2"](subs)
 assert(undos==1 and subs[3].text=="Привет")
 io.open=old_open
 print("PASS: mock Aegisub -> BMP + ASS -> conflict -> import")
+
+-- Structural edits must follow the original row's extra data.
+io.open = function(path,mode)
+    if mode=="rb" and not files[path] then return nil end
+    return {read=function() return files[path] end,
+        write=function(_,bytes) files[path]=bytes; return true end,
+        close=function() return true end}
+end
+subs.delete=function(i) table.remove(subs,i) end
+subs[4]={class="dialogue",text="Second",raw=subs[3].raw:gsub("Привет","Second"),extra={label="B"}}
+macros["1"](subs,{4},4)
+local rev=get("context.json"):match('"revision":"([^"]+)"')
+files["?user/kadr-result.rev"]=rev
+files["?user/kadr-result.ids"]=rev.."\n2"
+files["?user/kadr-result.ass"]=get("source.ass"):gsub("Dialogue: [^\n]+Привет\n",""):gsub("ScriptType: v4.00%+","ScriptType: v4.00+\nTitle: Demo")
+macros["2"](subs)
+assert(subs[3].text=="Second" and subs[3].extra.label=="B" and subs[4].key=="Title" and #subs==4)
+io.open=old_open
+print("PASS: structural edits + extra data")

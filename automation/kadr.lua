@@ -2,7 +2,7 @@
 script_name = "Kadr MCP"
 script_description = "Обмен субтитрами и позицией видео с Kadr"
 script_author = "Kadr"
-script_version = "0.1.0"
+script_version = "0.2.0"
 
 local style_format = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
 local event_format = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
@@ -241,10 +241,44 @@ local function import_project(subs)
     local result = read("result.ass"):gsub("^\239\187\191", ""):gsub("\r\n", "\n")
     assert(read("context.json") == context and read("result.rev"):match("^%s*([%w%-]+)%s*$") == revision,
         "Снимок изменился во время чтения.")
-    local header = assert(doc:match("^(.-%[V4%+ Styles%]\n)"))
-    assert(result:sub(1, #header) == header, "Изменение Script Info не поддерживается.")
+    local header = assert(result:match("^(%[Script Info%]\n.-%[V4%+ Styles%]\n)"))
     local changes, seen, ordinal, section = {}, {}, 0, "style"
-    local summary = {}
+    local summary, remove, info, consumed = {}, {}, {}, {}
+    local mapping = read("result.ids")
+    local order = {}
+    if mapping ~= "" then
+        local rev, csv = mapping:match("^([%w%-]+)\n([%d,]*)$")
+        assert(rev == revision, "Устаревшая карта строк")
+        for n in csv:gmatch("%d+") do
+            local index = tonumber(n)
+            assert(index <= #ids and not consumed[index], "Повреждённая карта строк")
+            if index > 0 then consumed[index] = true end
+            order[#order+1] = index
+        end
+    end
+    for i=1,#subs do
+        if subs[i].class=="info" then
+            local key = assert(subs[i].raw:match("^([^:]+):")):lower()
+            assert(not info[key], "Повтор ключа Script Info")
+            info[key]=i
+        end
+    end
+    for line in header:gmatch("[^\n]+") do
+        if line~="[Script Info]" and line~="[V4+ Styles]" then
+            local key,value=line:match("^([^:]+):%s*(.*)$")
+            assert(key, "Некорректный Script Info")
+            local i=info[key:lower()]
+            info[key:lower()]=nil
+            if not i or subs[i].raw~=line then
+                changes[#changes+1]={id=i,row={class="info",section="[Script Info]",key=key,value=value,raw=line}}
+                summary[#summary+1]="− "..(i and subs[i].raw or "").."\n+ "..line
+            end
+        end
+    end
+    for _,i in pairs(info) do
+        remove[#remove+1]=i
+        summary[#summary+1]="− "..subs[i].raw
+    end
     for line in result:sub(#header + 1):gmatch("[^\n]+") do
         if line == "[Events]" then
             section = "event"
@@ -260,8 +294,9 @@ local function import_project(subs)
             elseif section == "event" and (kind == "Dialogue" or kind == "Comment") then
                 ordinal = ordinal + 1
                 id, label = ids[ordinal], "#" .. ordinal
-                if originals[id] ~= line then
-                    parsed = event(split(payload, 10), copy_row(subs, id), kind == "Comment")
+                local original = ids[order[ordinal] or ordinal]
+                if original ~= id or originals[id] ~= line then
+                    parsed = event(split(payload, 10), copy_row(subs, original), kind == "Comment")
                 end
             else
                 error("Неизвестная строка в результате Kadr: " .. line)
@@ -273,11 +308,15 @@ local function import_project(subs)
             end
         end
     end
-    assert(ordinal >= #ids and section == "event", "Удаление строк не поддерживается.")
+    assert(section=="event" and (mapping=="" and ordinal>=#ids or mapping~="" and ordinal==#order), "Неверное количество реплик")
+    for i=ordinal+1,#ids do
+        remove[#remove+1]=ids[i]
+        summary[#summary+1]="− "..originals[ids[i]]
+    end
     for name in pairs(style_ids) do assert(seen[name], "Пропал стиль: " .. name) end
-    assert(#changes > 0, "В результате нет изменений.")
+    assert(#changes + #remove > 0, "В результате нет изменений.")
     local answer = aegisub.dialog.display({
-        {class="label", label="Kadr · Изменений: " .. #changes .. ". Проверьте перед применением.", x=0, y=0},
+        {class="label", label="Kadr · Изменений: " .. (#changes + #remove) .. ". Проверьте перед применением.", x=0, y=0},
         {class="textbox", name="diff", text=table.concat(summary, "\n\n"), x=0, y=1, width=64, height=18}
     }, {"Применить", "Отмена"}, {ok="Применить", cancel="Отмена"})
     if answer ~= "Применить" then return end
@@ -285,6 +324,8 @@ local function import_project(subs)
     for _, change in ipairs(changes) do
         if change.id then subs[change.id] = change.row end
     end
+    table.sort(remove, function(a,b) return a>b end)
+    for _,i in ipairs(remove) do subs.delete(i) end
     for _, change in ipairs(changes) do
         if not change.id then subs.append(change.row) end
     end

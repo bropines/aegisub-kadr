@@ -13,7 +13,7 @@ pub fn tools() -> Vec<Value> {
     let string = json!({"type":"string"});
     let add = json!({
         "text":string, "start_ms":positive, "end_ms":positive,
-        "layer":positive, "actor":string, "style":string
+        "layer":positive, "actor":string, "style":string,"comment":{"type":"boolean"},"effect":string,"margin_l":positive,"margin_r":positive,"margin_v":positive
     });
     let mut edit = add.clone();
     edit["id"] = json!({"type":"integer","minimum":1});
@@ -152,11 +152,11 @@ impl Row{
         Ok(json!({"id":id,"layer":d[0].trim().parse::<i64>().unwrap_or(0),
             "start_ms":ms(&d[1])?,"end_ms":ms(&d[2])?,"style":d[3],"actor":d[4],
             "comment":self.prefix.trim_start().to_ascii_lowercase().starts_with("comment:"),
-            "effect":d[8],"text":d[9],"segments":segments}))
+            "margin_l":d[5],"margin_r":d[6],"margin_v":d[7],"effect":d[8],"text":d[9],"segments":segments}))
     }
     fn edit(&mut self,a:&Value,styles:&[Row])->Res<()>{
         let d=&mut self.data;
-        if let Some(k)=a.as_object().ok_or("Expected edit object")?.keys().find(|k|!matches!(k.as_str(),"layer"|"actor"|"style"|"start_ms"|"end_ms"|"text"|"segments"|"raw"|"id")){
+        if let Some(k)=a.as_object().ok_or("Expected edit object")?.keys().find(|k|!matches!(k.as_str(),"layer"|"actor"|"style"|"start_ms"|"end_ms"|"text"|"segments"|"raw"|"id"|"effect"|"comment"|"margin_l"|"margin_r"|"margin_v")){
             return Err(format!("Unknown event field {k}"));
         }
         if a.get("style").is_some(){
@@ -165,6 +165,9 @@ impl Row{
             d[3]=style.into();
         }
         if a.get("actor").is_some(){d[4]=field(string(a,"actor")?)?.into();}
+        if a.get("effect").is_some(){d[8]=field(string(a,"effect")?)?.into();}
+        if let Some(v)=a.get("comment"){self.prefix=if v.as_bool().ok_or("Expected boolean comment")?{"Comment: ".into()}else{"Dialogue: ".into()};}
+        for (i,key) in [(5,"margin_l"),(6,"margin_r"),(7,"margin_v")]{if a.get(key).is_some(){let n=uint(a,key,0)?;if n>9999{return Err("Margin out of range".into())}d[i]=n.to_string();}}
         if a.get("layer").is_some(){
             let layer=uint(a,"layer",0)?;
             if layer>i32::MAX as u64{return Err("Layer out of range".into());}
@@ -274,7 +277,7 @@ pub fn run(name:&str,args:&Value,doc:&mut String)->Res<Value>{
             if !(1..=500).contains(&limit){return Err("limit must be 1..500".into());}
             let page:Res<Vec<_>>=events.iter().enumerate().skip(start).take(limit as usize).map(|(i,r)|r.event(i+1)).collect();
             return Ok(json!({"lines":page?,"total":events.len(),"styles":styles.iter().map(Row::style).collect::<Vec<_>>(),
-                "play_res_x":x,"play_res_y":y,"offset":start}));
+                "script_info":crate::structure::info(doc),"play_res_x":x,"play_res_y":y,"offset":start}));
         }
         "ass_edit"=>{
             let edits=args["edits"].as_array().filter(|x|!x.is_empty()).ok_or("Expected nonempty edits")?;
