@@ -2,7 +2,10 @@ use super::*;
 mod models;
 use models::{Download, Model, MODELS, VAD};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{self, TryRecvError};
 
 const LANGUAGES: &[(&str, &str)] = &[
     ("auto", "Автоопределение"),
@@ -32,6 +35,117 @@ const LANGUAGES: &[(&str, &str)] = &[
 const OK: Color32 = Color32::from_rgb(135, 209, 171);
 const WARN: Color32 = Color32::from_rgb(246, 180, 132);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Engine {
+    #[default]
+    Auto,
+    Cpu,
+    Vulkan,
+}
+impl Engine {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Vulkan => "vulkan",
+        }
+    }
+    fn from_settings(opts: &Value) -> Self {
+        match opts["backend"].as_str() {
+            Some("cpu") => Self::Cpu,
+            Some("vulkan") => Self::Vulkan,
+            _ => Self::Auto,
+        }
+    }
+}
+
+type Devices = Result<Vec<String>, String>;
+
+fn parse_devices(bytes: &[u8]) -> Devices {
+    let output = String::from_utf8_lossy(bytes);
+    let mut devices = vec![];
+    for name in output
+        .lines()
+        .filter_map(|s| s.strip_prefix("KADR_DEVICE="))
+        .take(256)
+    {
+        // Keep duplicate and unnamed devices: their positions are Vulkan indices.
+        let name = name.trim();
+        devices.push(if name.is_empty() {
+            format!("GPU {}", devices.len())
+        } else {
+            name.to_owned()
+        });
+    }
+    if devices.is_empty() {
+        Err("Видеокарты Vulkan не найдены".into())
+    } else {
+        Ok(devices)
+    }
+}
+
+fn detect_devices(home: &Path) -> Devices {
+    let cli = home.join("whisper-vulkan.exe");
+    if !cli.is_file() {
+        return Err("Нет whisper-vulkan.exe в папке Studio".into());
+    }
+    let loader = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .is_some_and(|p| p.join("System32/vulkan-1.dll").is_file());
+    if !loader {
+        return Err("Нет Vulkan Runtime. Проверьте драйвер видеокарты".into());
+    }
+    let mut cmd = Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd.arg("--kadr-devices").current_dir(home);
+    probe(&mut cmd, Duration::from_secs(5))
+}
+
+fn probe(cmd: &mut Command, timeout: Duration) -> Devices {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("Ошибка запуска Vulkan • {e}"))?;
+    let start = Instant::now();
+    let mut pipe = child.stdout.take().unwrap().take(128 * 1024 + 1);
+    // Drain concurrently so a full stdout pipe cannot block the timeout.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = vec![];
+        let result = pipe.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = tx.send(result);
+    });
+    let failed = "Не удалось опросить Vulkan";
+    let timed_out = "Истекло время проверки Vulkan";
+    loop {
+        match child.try_wait() {
+            Ok(Some(exit)) if !exit.success() => return Err(failed.into()),
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
+            status => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(if status.is_err() { failed } else { timed_out }.into());
+            }
+        }
+    }
+    let bytes = rx
+        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        .map_err(|_| timed_out)?
+        .map_err(|_| failed)?;
+    if bytes.len() > 128 * 1024 {
+        return Err(failed.into());
+    }
+    parse_devices(&bytes)
+}
+
 pub(crate) struct Speech {
     root: PathBuf,
     loaded: bool,
@@ -43,6 +157,10 @@ pub(crate) struct Speech {
     silence: u32,
     speech: u32,
     translate: bool,
+    engine: Engine,
+    gpu_device: u8,
+    devices: Option<Devices>,
+    scan: Option<mpsc::Receiver<Devices>>,
     download: Option<Download>,
     notice: Option<(String, Color32)>,
 }
@@ -70,6 +188,10 @@ impl Default for Speech {
             silence: 100,
             speech: 250,
             translate: false,
+            engine: Default::default(),
+            gpu_device: 0,
+            devices: None,
+            scan: None,
             download: None,
             notice: None,
         }
@@ -124,6 +246,12 @@ impl Speech {
                 {
                     self.vad_path = path.into();
                 }
+                self.translate = opts["translate"] == true;
+                self.engine = Engine::from_settings(&opts);
+                self.gpu_device = opts["gpu_device"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or_default();
                 self.vad = opts["vad"] == true;
                 self.threshold = opts["vad_threshold"]
                     .as_f64()
@@ -150,7 +278,7 @@ impl Speech {
     }
 
     fn settings(&self, model: &str, language: &str) -> Value {
-        json!({"model":model,"language":language,"vad":self.vad,"vad_model_path":self.vad_path,
+        json!({"backend":self.engine.id(),"gpu_device":self.gpu_device,"model":model,"language":language,"vad":self.vad,"vad_model_path":self.vad_path,
             "vad_threshold":self.threshold,"vad_min_speech_duration_ms":self.speech,
             "vad_min_silence_duration_ms":self.silence,"translate":self.translate})
     }
@@ -161,6 +289,26 @@ impl Speech {
         fs::rename(tmp, self.root.join("speech.json"))
     }
     fn poll(&mut self, ctx: &Context, model: &mut String) {
+        if let Some(scan) = &self.scan {
+            let result = match scan.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => Some(Err("Проверка Vulkan прервана".into())),
+                Err(TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                    None
+                }
+            };
+            if let Some(result) = result {
+                if result
+                    .as_ref()
+                    .is_ok_and(|list| self.gpu_device as usize >= list.len())
+                {
+                    self.gpu_device = 0;
+                }
+                self.devices = Some(result);
+                self.scan = None;
+            }
+        }
         let Some(job) = self.download.as_mut() else {
             return;
         };
@@ -184,6 +332,86 @@ impl Speech {
                     }
                 }
                 (format!("{} загружена. SHA-256 совпадает.", m.name), OK)
+            }
+        });
+    }
+    fn scan_devices(&mut self, ctx: &Context) {
+        if self.scan.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.scan = Some(rx);
+        self.devices = None;
+        std::thread::spawn(move || {
+            let _ = tx.send(detect_devices(&backend::home()));
+        });
+        ctx.request_repaint();
+    }
+    fn engine_panel(&mut self, ui: &mut Ui) {
+        card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                section(ui, "Обработка");
+                ui.selectable_value(&mut self.engine, Engine::Auto, "Авто")
+                    .on_hover_text("Сначала Vulkan, при недоступности — процессор");
+                ui.selectable_value(&mut self.engine, Engine::Cpu, "CPU")
+                    .on_hover_text("Только процессор");
+                ui.selectable_value(&mut self.engine, Engine::Vulkan, "GPU · Vulkan")
+                    .on_hover_text("Только выбранная видеокарта, без перехода на CPU");
+                if self.engine != Engine::Cpu
+                    && ui
+                        .add_enabled(self.scan.is_none(), Button::new("Обновить"))
+                        .on_hover_text("Проверить видеокарты ещё раз")
+                        .clicked()
+                {
+                    self.scan_devices(ui.ctx());
+                }
+            });
+            if self.engine == Engine::Cpu {
+                return;
+            }
+            if self.devices.is_none() && self.scan.is_none() {
+                self.scan_devices(ui.ctx())
+            }
+            match self.devices.as_ref() {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(label("Проверяю доступность Vulkan…"));
+                    });
+                }
+                Some(Ok(list)) => {
+                    ui.horizontal(|ui| {
+                        ui.label(label("Видеокарта")).on_hover_text("Выберите адаптер для Whisper. Для крупных моделей потребуется больше видеопамяти.");
+                        let selected = self.gpu_device as usize;
+                        ComboBox::from_id_salt("whisper-gpu")
+                            .width((ui.available_width() - 4.).max(125.))
+                            .truncate()
+                            .selected_text(format!("{} · {}", selected, list[selected]))
+                            .show_ui(ui, |ui| {
+                                for (i, name) in list.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut self.gpu_device,
+                                        i as u8,
+                                        format!("{i} · {name}"),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(&list[selected]);
+                    });
+                }
+                Some(Err(message)) => {
+                    let suffix = if self.engine == Engine::Auto {
+                        ". Будет использован CPU."
+                    } else {
+                        ". Выберите «Авто» или CPU."
+                    };
+                    ui.label(
+                        RichText::new(format!("{message}{suffix}"))
+                            .size(12.)
+                            .color(WARN),
+                    );
+                }
             }
         });
     }
@@ -335,13 +563,13 @@ impl Speech {
                             .fixed_decimals(2),
                     )
                     .on_hover_text("Повышайте порог, чтобы отсечь больше шума");
-                    ui.label(label("Мин. речь"));
+                    ui.label(label("Мин. речь")).on_hover_text("Более короткие фрагменты будут пропущены. Уменьшите значение для коротких реплик.");
                     ui.add(
                         DragValue::new(&mut self.speech)
                             .range(0..=60000)
                             .suffix(" мс"),
                     );
-                    ui.label(label("Мин. пауза"));
+                    ui.label(label("Мин. пауза")).on_hover_text("Пауза такой длины разделяет фрагменты речи. Увеличьте значение, если фразы дробятся.");
                     ui.add(
                         DragValue::new(&mut self.silence)
                             .range(0..=60000)
@@ -391,6 +619,9 @@ impl Studio {
         if !speech.visible {
             speech.open(model, language);
             speech.visible = true;
+            if speech.engine != Engine::Cpu {
+                speech.scan_devices(ctx);
+            }
         }
         let mut open = true;
         let mut done = None;
@@ -404,7 +635,7 @@ impl Studio {
             .show(ctx, |ui| {
                 ui.set_width((screen.width() - 48.).clamp(345., 545.));
                 ScrollArea::vertical()
-                    .max_height((screen.height() - 115.).max(200.))
+                    .max_height((screen.height() - 183.).max(120.))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(label("Аудио"));
@@ -418,9 +649,15 @@ impl Studio {
                             )
                             .on_hover_text(&audio);
                         });
+                        CollapsingHeader::new("Как получить субтитры").show(ui,|ui|{
+                            ui.label("1. Подключите аудио и выберите модель. Для пробы подойдёт Tiny, для более точного текста — Small или крупнее.");
+                            ui.label("2. Укажите язык речи. В режиме «Авто» Whisper попробует видеокарту и при необходимости перейдёт на процессор.");
+                            ui.label("3. Для записей с длинными паузами включите Silero VAD. Если пропадают короткие слова, уменьшите минимальную длительность речи.");
+                            ui.label("4. Сохраните результат в новый SRT и проверьте его перед импортом. Открытые субтитры сохранятся без изменений.");
+                        });
                         speech.library(ui, model);
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("Язык");
+                            ui.label("Язык").on_hover_text("Если язык речи известен, укажите его для всей записи. Это особенно полезно на коротких фрагментах.");
                             ComboBox::from_id_salt("whisper-language")
                                 .width(165.)
                                 .selected_text(
@@ -442,15 +679,22 @@ impl Studio {
                                 !turbo,
                                 Checkbox::new(&mut speech.translate, "Перевести на английский"),
                             )
+                            .on_hover_text("В SRT попадёт английский перевод вместо расшифровки на языке записи")
                             .on_disabled_hover_text("Для перевода выберите другую модель");
                         });
+                        speech.engine_panel(ui);
                         speech.vad_panel(ui);
                         speech.progress(ui);
+                    });
                         ui.separator();
                         let warning = if audio.is_empty() {
                             Some("Подключите аудио. Модели можно скачать заранее.")
                         } else if !Path::new(model).is_file() {
                             Some("Скачайте модель или выберите существующий файл GGML.")
+                        } else if speech.engine == Engine::Vulkan
+                            && !matches!(speech.devices, Some(Ok(_)))
+                        {
+                            Some("Для запуска в режиме Vulkan нужна доступная видеокарта.")
                         } else if speech.vad && !speech.vad_path.is_file() {
                             Some("Скачайте Silero или отключите детектор речи.")
                         } else {
@@ -480,7 +724,6 @@ impl Studio {
                                 close = button(ui, "Закрыть");
                             })
                         });
-                    });
             });
         if !open
             || close
@@ -510,6 +753,9 @@ mod tests {
             root: root.clone(),
             vad: true,
             speech: 300,
+            engine: Engine::Vulkan,
+            gpu_device: 255,
+            translate: true,
             ..Default::default()
         };
         state.persist(&model, "ja").unwrap();
@@ -524,7 +770,53 @@ mod tests {
         assert_eq!(lang, "ja");
         assert!(restored.vad);
         assert_eq!(restored.speech, 300);
+        assert!(restored.translate);
+        assert_eq!(restored.engine, Engine::Vulkan);
+        assert_eq!(restored.gpu_device, 255);
         fs::remove_file(root.join("speech.json")).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn device_indices_do_not_shift() {
+        let records =
+            b"info\nKADR_DEVICE=GPU A\r\nKADR_DEVICE=GPU A\nKADR_DEVICE=\nKADR_DEVICE=GPU B\n";
+        assert_eq!(
+            parse_devices(records).unwrap(),
+            ["GPU A", "GPU A", "GPU 2", "GPU B"]
+        );
+        assert!(parse_devices(b"GPU=not a device\n").is_err());
+        assert_eq!(
+            parse_devices("KADR_DEVICE=A\n".repeat(300).as_bytes())
+                .unwrap()
+                .len(),
+            256
+        );
+        assert_eq!(
+            Engine::from_settings(&json!({"backend":"old"})),
+            Engine::Auto
+        );
+        assert_eq!(
+            Engine::from_settings(&json!({"backend":"cpu"})),
+            Engine::Cpu
+        );
+    }
+    #[cfg(unix)]
+    #[test]
+    fn probe_enforces_timeout_and_exit_code() {
+        assert!(probe(&mut Command::new("false"), Duration::from_secs(2)).is_err());
+        assert!(
+            probe(Command::new("sleep").arg("3"), Duration::from_millis(30))
+                .unwrap_err()
+                .contains("время")
+        );
+        assert_eq!(
+            probe(
+                Command::new("printf").arg("KADR_DEVICE=Test\n"),
+                Duration::from_secs(2)
+            )
+            .unwrap(),
+            ["Test"]
+        );
     }
 }

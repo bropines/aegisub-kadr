@@ -187,6 +187,10 @@ fn matches_query(a: &Value, q: &str) -> bool {
 
 impl Studio {
     pub(crate) fn run_action(&mut self, id: usize) {
+        if self.dirty {
+            self.defer(crate::After::Action(id));
+            return;
+        }
         if let Some(key) = self.doc["snapshot"]["actions"]
             .as_array()
             .and_then(|list| list.iter().find(|a| self::id(a) == Some(id)))
@@ -195,10 +199,6 @@ impl Studio {
             if self.route_action(&key) {
                 return;
             }
-        }
-        if self.dirty {
-            self.fail("Сначала примените или сбросьте правку реплики");
-            return;
         }
         if !self.host.editor() || !self.connected || !self.doc["snapshot"]["actions"].is_array() {
             self.fail("Для команд запустите Studio с комплектным движком");
@@ -244,11 +244,7 @@ impl Studio {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.;
                     if ui.button(RichText::new("Стили…").color(ACCENT)).clicked() {
-                        if self.dirty {
-                            self.fail("Сначала примените правку текста")
-                        } else {
-                            self.styles.open(&self.doc, &self.style)
-                        }
+                        self.route_action("tool/style/manager");
                     }
                     controls::divider(ui);
                     if let Some(list) = self.doc["snapshot"]["actions"].as_array() {
@@ -280,6 +276,9 @@ impl Studio {
                             } else {
                                 "       Ctrl+K"
                             });
+                            let r = r.on_hover_text(
+                                "Найдите команду по названию или сочетанию клавиш и нажмите Enter.",
+                            );
                             icons::icon(
                                 ui.painter(),
                                 r.rect.left_center() + vec2(15., 0.),

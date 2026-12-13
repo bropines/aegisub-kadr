@@ -3,11 +3,14 @@
 # No editor or active project is required. All test output stays in an isolated folder.
 [CmdletBinding()]
 param(
-    [string]$Bundle = (Join-Path $PSScriptRoot '..\outputs\aegisub-kadr-0.7.0-windows-x64'),
+    [string]$Bundle = (Join-Path $PSScriptRoot '..\outputs\aegisub-kadr-0.8.0-windows-x64'),
     [Parameter(Mandatory)][string]$Wav,
     [string]$Model,
     [string]$Expect = 'Americans',
     [string]$Language = "en",
+    [ValidateSet('auto','cpu','vulkan')][string]$Backend = 'auto',
+    [ValidateRange(0,255)][int]$GpuDevice = 0,
+    [switch]$CheckFallback,
     [switch]$CheckTimeout
 )
 $ErrorActionPreference = 'Stop'
@@ -72,10 +75,20 @@ try {
         name='whisper_transcribe'
         arguments=@{wav_path=$inputWav;output_path=$target;language=$Language;threads=2;timeout_sec=120}
     }
+    $params.arguments.backend = $Backend.ToLowerInvariant()
+    $params.arguments.gpu_device = $GpuDevice
     if ($customModel) { $params.arguments.model_path = $Model }
     $reply = Invoke-WhisperTestRequest 'run' 'tools/call' $params
     if ($reply.isError) { throw $reply.content[0].text }
     $data = ConvertFrom-Json -InputObject $reply.content[0].text
+    if ($data.backend -notin @('cpu','vulkan') -or ($Backend -ne 'auto' -and $data.backend -ne $Backend)) {
+        throw "Unexpected backend $($data.backend)"
+    }
+    if (($data.backend -eq 'vulkan') -ne [bool]$data.device) { throw 'Unexpected GPU confirmation' }
+    if (($Backend -eq 'auto' -and $data.backend -eq 'cpu') -ne [bool]$data.fallback_reason) {
+        throw "Unexpected fallback reason $($data.fallback_reason)"
+    }
+    Write-Host "Backend $($data.backend) GPU $($data.device) fallback $($data.fallback_reason)"
     if ($data.model_path -ne $Model) { throw "Unexpected model path $($data.model_path)" }
     if ($data.output_path -cne $target -or $data.duration_ms -le 0 -or $data.srt -notmatch '\d{2}:\d{2}:\d{2},\d{3} --> ') {
         throw 'Missing output path, duration or SRT timecode'
@@ -90,6 +103,31 @@ try {
         throw 'Existing SRT not protected'
     }
     $params.arguments.Remove('output_path')
+    $params.arguments.gpu_device = 256
+    $invalidGpu = Invoke-WhisperTestRequest 'invalid-gpu' 'tools/call' $params
+    if (!$invalidGpu.isError -or $invalidGpu.content[0].text -notmatch 'gpu_device') { throw 'Invalid GPU index accepted' }
+    if ($CheckFallback) {
+        # The test host must have fewer than 256 Vulkan GPUs.
+        $params.arguments.backend = 'vulkan'
+        $params.arguments.gpu_device = 255
+        $probe = Join-Path $folder 'fallback.srt'
+        $params.arguments.output_path = $probe
+        $strict = Invoke-WhisperTestRequest 'strict-gpu' 'tools/call' $params
+        if (!$strict.isError -or $strict.content[0].text -notmatch 'Vulkan' -or (Test-Path -LiteralPath $probe)) {
+            throw 'Vulkan failure must not publish the CPU result in strict mode'
+        }
+        $params.arguments.backend = 'auto'
+        $auto = Invoke-WhisperTestRequest 'fallback' 'tools/call' $params
+        if ($auto.isError) { throw $auto.content[0].text }
+        $result = ConvertFrom-Json -InputObject $auto.content[0].text
+        if ($result.backend -ne 'cpu' -or $result.device -or !$result.fallback_reason -or [IO.File]::ReadAllText($probe) -cne $result.srt) {
+            throw 'Expected a separate CPU retry and matching SRT'
+        }
+        Write-Host "Fallback passed $($result.fallback_reason)"
+        $params.arguments.Remove('output_path')
+    }
+    $params.arguments.backend = 'cpu'
+    $params.arguments.gpu_device = 0
     $params.arguments.threads = 0
     $invalid = Invoke-WhisperTestRequest 'invalid' 'tools/call' $params
     if (!$invalid.isError -or $invalid.content[0].text -notmatch 'threads') { throw 'Invalid thread count accepted' }

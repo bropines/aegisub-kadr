@@ -16,7 +16,7 @@ const INK: Color32 = Color32::from_rgb(25, 26, 30);
 #[derive(Default)]
 pub struct CanvasState {
     // Deliberately no texture, decoded frame, document copy or glyph cache here.
-    drag: Option<Drag>,
+    drag: Option<Box<Drag>>,
     visual: visual::Tools,
     // Zoom is expressed in physical display pixels per source pixel. 0 = Fit.
     source: Vec2,
@@ -26,6 +26,14 @@ pub struct CanvasState {
 }
 
 impl CanvasState {
+    /// Consume the current frame's transient ASS edit. Never publish this as a document edit.
+    pub fn draft(&mut self) -> Option<Value> {
+        self.visual.preview.take().map(|edit| *edit)
+    }
+    pub fn is_dragging(&self) -> bool {
+        self.drag.is_some() || self.visual.busy()
+    }
+
     /// Call when the player reports original video dimensions. Preview frames
     /// can be downsampled during playback without affecting the camera.
     pub fn set_source_size(&mut self, w: u32, h: u32) {
@@ -672,23 +680,26 @@ fn cursor(h: [i8; 2]) -> CursorIcon {
 
 impl Drag {
     fn apply(self, old: Rect, point: Pos2, scale: Vec2, mods: egui::Modifiers) -> Rect {
-        let delta = point - self.origin;
+        let mut delta = point - self.origin;
         if delta.length_sq() < 4. {
             return old;
         }
         let mut next = old;
         let middle = self.frame.center();
         if self.handle == [0, 0] {
+            if mods.shift {
+                if delta.x.abs() > delta.y.abs() {
+                    delta.y = 0.;
+                } else {
+                    delta.x = 0.;
+                }
+            }
             for i in 0..2 {
                 let mut d = delta[i];
                 let adjustment = middle[i] - old.center()[i] - d;
                 if !mods.alt && d.abs() > 0.05 && adjustment.abs() < 6. {
                     d += adjustment;
                 }
-                let near = self.frame.min[i] - old.min[i];
-                let far = self.frame.max[i] - old.max[i];
-                // Oversized captions can slide between their two edge limits.
-                d = d.clamp(near.min(far), near.max(far));
                 next.min[i] += d;
                 next.max[i] += d;
             }
@@ -737,8 +748,15 @@ fn badge(p: &Painter, frame: Rect, avoid: Rect, message: &str) {
         return;
     }
     let mut bounds = Rect::from_min_size(frame.min + Vec2::splat(8.), sz);
+    if avoid.is_positive()
+        && avoid.top() < frame.top() + 90.
+        && avoid.bottom() < frame.center().y
+        && bounds.intersects(avoid.expand(8.))
+    {
+        bounds = bounds.translate(vec2(0., avoid.bottom() + 6. - bounds.top()));
+    }
     if bounds.intersects(avoid.expand(8.)) || sz.x + 232. > frame.width() {
-        bounds = bounds.translate(vec2(0., frame.height() - sz.y - 16.));
+        bounds = bounds.translate(vec2(0., frame.bottom() - 8. - bounds.bottom()));
     }
     p.rect_filled(bounds, 5, Color32::from_black_alpha(205));
     p.galley(bounds.min + vec2(9., 5.), text, Color32::WHITE);
@@ -786,6 +804,27 @@ fn ghost(p: &Painter, rect: Rect, source: &egui::Galley, ax: f32) {
     p.galley(rect.min, galley.into(), Color32::WHITE);
 }
 
+/// Same fallback rules as Aegisub AssFile::GetResolution for missing axes.
+pub fn play_res(doc: &Value) -> [f32; 2] {
+    let axis = |key: &str, tag: &str| {
+        number(&doc[key])
+            .or_else(|| number(&doc["script_info"][tag]))
+            .filter(|&v| (1.0..=65535.).contains(&v))
+            .unwrap_or_default() as u32
+    };
+    let (w, h) = match (
+        axis("play_res_x", "PlayResX"),
+        axis("play_res_y", "PlayResY"),
+    ) {
+        (0, 0) => (384, 288),
+        (0, 1024) | (1280, 0) => (1280, 1024),
+        (0, h) => (h * 4 / 3, h),
+        (w, 0) => (w, w * 3 / 4),
+        pair => pair,
+    };
+    [w.clamp(1, 65535) as f32, h.clamp(1, 65535) as f32]
+}
+
 pub fn show(
     ui: &mut egui::Ui,
     size: Vec2,
@@ -795,6 +834,7 @@ pub fn show(
     active: bool,
     state: &mut CanvasState,
 ) -> Option<Value> {
+    state.visual.preview = None;
     let (outer, area) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::hover());
     let p = ui.painter_at(outer);
     p.rect_filled(outer, 6, INK);
@@ -825,13 +865,16 @@ pub fn show(
     } else {
         Rect::NOTHING
     };
+    let picking = crate::eyedropper::active(ui.ctx());
     let editable = active && ui.is_enabled() && line["id"].as_u64().is_some_and(|id| id > 0);
     let palette = if editable {
         visual::palette(outer)
     } else {
         Rect::NOTHING
     };
-    view.interact(ui, state, bar, palette);
+    if !picking {
+        view.interact(ui, state, bar, state.visual.controls_area(palette));
+    }
     let frame = view.frame(state);
     p.image(
         texture.id(),
@@ -839,18 +882,40 @@ pub fn show(
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
     );
+    if picking {
+        state.drag = None;
+        state.visual.cancel();
+        crate::eyedropper::overlay(ui, outer, frame);
+        return None;
+    }
     let edit = if editable && !state.panning && palette.is_positive() && !state.visual.basic() {
         state.drag = None;
         state
             .visual
-            .overlay(ui, &area, frame, line, res, [bar, palette])
+            .overlay(ui, &area, frame, line, res, [bar, palette], pixels.y)
     } else if editable && !state.panning {
-        state.visual.cancel();
         overlay(ui, &area, frame, line, res, state, [bar, palette])
     } else {
         state.drag = None;
         None
     };
+    if !editable && !state.panning && area.hovered() {
+        let reason = line["inactive_reason"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if line["id"].as_u64().is_none() {
+                    "Выберите реплику в таблице"
+                } else if line["comment"] == true {
+                    "Комментарий не выводится на видео"
+                } else if !ui.is_enabled() {
+                    "Дождитесь окончания операции"
+                } else {
+                    "Остановите видео и выберите нужную реплику"
+                }
+            });
+        badge(&p, outer, bar, reason);
+    }
     if !editable || state.panning {
         state.visual.cancel();
     }
@@ -868,7 +933,7 @@ fn overlay(
     state: &mut CanvasState,
     toolbar: [Rect; 2],
 ) -> Option<Value> {
-    let prev = state.drag.take();
+    let prev = state.drag.take().map(|d| *d);
     if line["comment"] == true || frame.size().min_elem() < 30. {
         return None;
     }
@@ -884,16 +949,11 @@ fn overlay(
         return None;
     }
     let Some(label) = Label::parse(line, res) else {
-        if area.hovered() && !raw.is_empty() {
-            badge(
-                &p,
-                visible,
-                toolbar[1],
-                "Выберите инструмент или измените теги ASS",
-            );
-        }
-        return None;
+        return state
+            .visual
+            .overlay(ui, area, frame, line, res.into(), toolbar, state.source.y);
     };
+    state.visual.cancel();
     let ratio = frame.size() / res;
     let galley = label.block.is_none().then(|| {
         p.layout_no_wrap(
@@ -914,11 +974,19 @@ fn overlay(
         return None;
     }
     let original = Rect::from_min_size(frame.min + label.position * ratio - sz * label.anchor, sz);
-    let target = original.expand(7.).intersect(visible);
+    let target = area.rect.intersect(ui.clip_rect());
     if !target.is_positive() {
         return None;
     }
-    let response = ui.interact(target, area.id.with(("transform", id)), Sense::drag());
+    let response = ui.interact(
+        target,
+        area.id.with(("transform", id)),
+        if ui.input(|i| i.modifiers.command) {
+            Sense::click_and_drag()
+        } else {
+            Sense::drag()
+        },
+    );
     let mut hash = DefaultHasher::new();
     (id, raw).hash(&mut hash);
     for n in [res.x, res.y, original.min.x, original.min.y, sz.x, sz.y] {
@@ -935,6 +1003,16 @@ fn overlay(
             i.modifiers,
         )
     });
+    if !cancel && mods.command && response.clicked_by(PointerButton::Primary) {
+        if let Some(pt) =
+            pointer.filter(|pt| target.contains(*pt) && !toolbar.iter().any(|r| r.contains(*pt)))
+        {
+            let pos = (pt - frame.min) / ratio;
+            return label
+                .edited(raw, pos, label.scale)
+                .map(|text| json!({"id":id,"text":text,"raw":true}));
+        }
+    }
     let mut dragging = prev.filter(|d| d.key == key && d.frame == frame);
     if response.drag_started_by(PointerButton::Primary) {
         if let Some(origin) =
@@ -964,17 +1042,29 @@ fn overlay(
     let mut output = None;
     let mut bounds = original;
     if let Some((d, point)) = drag {
-        bounds = d.apply(original, visible.clamp(point), label.scale, mods);
+        bounds = d.apply(
+            original,
+            if d.handle == [0, 0] {
+                point
+            } else {
+                visible.clamp(point)
+            },
+            label.scale,
+            mods,
+        );
         if down {
-            state.drag = Some(d);
+            state.drag = Some(Box::new(d));
         }
         if bounds != original {
             let position = bounds.min - frame.min;
             let position = (position + bounds.size() * label.anchor) / ratio;
             let scale = label.scale * (bounds.size() / original.size());
-            if released && response.drag_stopped_by(PointerButton::Primary) {
-                if let Some(text) = label.edited(raw, position, scale) {
-                    output = Some(json!({"id":id,"text":text,"raw":true}));
+            if let Some(text) = label.edited(raw, position, scale) {
+                let edit = json!({"id":id,"text":text,"raw":true});
+                if released && response.drag_stopped_by(PointerButton::Primary) {
+                    output = Some(edit);
+                } else if down {
+                    state.visual.preview = Some(Box::new(edit));
                 }
             }
             for axis in 0..2 {
@@ -989,9 +1079,11 @@ fn overlay(
                 };
                 p.line_segment([a, b], (1., color));
             }
-            p.rect_filled(bounds, 1, Color32::from_black_alpha(155));
-            if let Some(g) = &galley {
-                ghost(&p, bounds, g, label.anchor.x);
+            if line["live_preview"] != true {
+                p.rect_filled(bounds, 1, Color32::from_black_alpha(155));
+                if let Some(g) = &galley {
+                    ghost(&p, bounds, g, label.anchor.x);
+                }
             }
             badge(
                 &p,
@@ -1003,13 +1095,31 @@ fn overlay(
                 ),
             );
         }
+    } else if !visible.intersects(bounds) {
+        badge(
+            &p,
+            visible,
+            toolbar[1],
+            &format!(
+                "За кадром   X {:.1}   Y {:.1}",
+                label.position.x, label.position.y
+            ),
+        );
     } else if hover.is_some() {
         badge(
             &p,
             visible,
             bounds.union(toolbar[1]),
-            "Shift  ·  Пропорции     Alt  ·  Без привязки",
+            if hover == Some([0, 0]) {
+                "Тяните кадр   ·   Ctrl + клик — поставить сюда"
+            } else {
+                "Shift — пропорции   ·   Alt — без привязки"
+            },
         );
+    }
+    if !visible.intersects(bounds) {
+        let at = visual::motion::proxy(bounds.center(), visible, toolbar);
+        p.circle(at, 6., ACCENT, (1., INK));
     }
     draw_box(&p, bounds, hover);
     output
@@ -1077,7 +1187,7 @@ mod tests {
     }
 
     #[test]
-    fn move_and_resize_stay_in_source_frame() {
+    fn move_can_leave_frame_but_resize_is_bounded() {
         let frame = Rect::from_min_size(pos2(30., 25.), vec2(450., 300.));
         let old = Rect::from_min_size(pos2(160., 40.), vec2(120., 70.));
         for handle in [[0, 0], [-1, -1], [1, 1], [0, 1], [1, 0]] {
@@ -1089,7 +1199,11 @@ mod tests {
             };
             for corner in [pos2(-1e5, -1e5), pos2(1e5, 1e5), pos2(-1e5, 1e5)] {
                 let b = d.apply(old, corner, Vec2::splat(100.), Modifiers::NONE);
-                assert!(frame.expand(0.01).contains_rect(b));
+                if handle == [0, 0] {
+                    assert!(!frame.intersects(b));
+                } else {
+                    assert!(frame.expand(0.01).contains_rect(b));
+                }
             }
         }
     }

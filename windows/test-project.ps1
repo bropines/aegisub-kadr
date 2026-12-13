@@ -1,6 +1,6 @@
 # PowerShell 7. Use a disposable portable profile. Only the test process is stopped.
 param(
-    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-0.7.0-windows-x64",
+    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-0.8.0-windows-x64",
     [Parameter(Mandatory)][string]$Media
 )
 $ErrorActionPreference = 'Stop'

@@ -1,5 +1,60 @@
 use super::*;
-use controls::{stamp, tool};
+use controls::tool;
+pub(crate) fn colour_button(
+    ui: &mut Ui,
+    colour: &mut [u8; 4],
+    target: eyedropper::Target,
+) -> Response {
+    let [r, g, b, a] = *colour;
+    let mut c = Color32::from_rgb(r, g, b);
+    let id = ui.auto_id_with("palette");
+    let mut res = ui.add(Button::new("").fill(c).min_size(vec2(32., 22.)));
+    if res.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    let mut changed = false;
+    let direction = if res.rect.top() > ui.ctx().screen_rect().center().y {
+        AboveOrBelow::Above
+    } else {
+        AboveOrBelow::Below
+    };
+    popup_above_or_below_widget(
+        ui,
+        id,
+        &res,
+        direction,
+        PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_width(268.);
+            ui.spacing_mut().slider_width = 260.;
+            changed = color_picker::color_picker_color32(ui, &mut c, color_picker::Alpha::Opaque);
+            ui.separator();
+            ui.horizontal(|ui| {
+                eyedropper::button(ui, target, [r, g, b]);
+                ui.label("Пипетка с кадра");
+                ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
+            });
+            if matches!(target, eyedropper::Target::Style(_)) {
+                let mut opacity = a;
+                if ui
+                    .add(Slider::new(&mut opacity, 0..=255).text("Непрозрачность"))
+                    .changed()
+                {
+                    colour[3] = opacity;
+                    changed = true;
+                }
+            }
+            if eyedropper::active(ui.ctx()) {
+                ui.memory_mut(|m| m.close_popup())
+            }
+        },
+    );
+    if changed {
+        colour[..3].copy_from_slice(&c.to_array()[..3]);
+        res.mark_changed();
+    }
+    res
+}
 impl Studio {
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui| {
@@ -36,12 +91,12 @@ impl Studio {
                 self.send("editor_redo", json!({}));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(ui, "save", "Сохранить", "Сохранить проект   Ctrl+S")
+                if tool(ui, "save", "Сохранить", "Записать изменения на диск. Для нового проекта выберите имя файла.   Ctrl+S")
                 {
                     self.save()
                 }
                 ui.separator();
-                if tool(ui, "mic", "Whisper", "Создать SRT из открытой аудиодорожки")
+                if tool(ui, "mic", "Whisper", "Распознать речь в SRT. Откройте аудио, выберите модель и язык, затем укажите файл для записи.")
                 {
                     self.whisper = true;
                 }
@@ -49,11 +104,11 @@ impl Studio {
                     ui,
                     "sync",
                     if self.connected {
-                        "MCP"
+                        "Синхронизация MCP"
                     } else {
                         "Подключить"
                     },
-                    "Обновить из редактора и получить опубликованные изменения агента",
+                    "Получить проект и опубликованные правки агента из Aegisub. Для подключения агента добавьте сервер Kadr в настройках MCP.",
                 ) {
                     self.send(
                         if self.connected {
@@ -103,50 +158,29 @@ impl Studio {
                 .add(DragValue::new(&mut self.layer).range(0..=i32::MAX))
                 .changed();
         });
-        ui.horizontal(|ui| {
-            for (title, edge) in [("Вход", &mut self.start), ("Выход", &mut self.end)] {
-                if ui
-                    .add(Button::new(RichText::new(title).size(12.)))
-                    .on_hover_text("Установить по текущему кадру")
-                    .clicked()
-                {
-                    *edge = clock(self.time);
-                    self.dirty = true;
-                }
-                self.dirty |= ui
-                    .add(
-                        TextEdit::singleline(edge)
-                            .font(TextStyle::Monospace)
-                            .desired_width(91.),
-                    )
-                    .changed();
-            }
-            if let (Some(a), Some(b)) = (stamp(&self.start), stamp(&self.end)) {
-                let dur = b - a;
-                ui.label(
-                    label(format!("{:.2} с", dur as f64 / 1000.)).color(if dur <= 0 {
-                        Color32::LIGHT_RED
-                    } else {
-                        MUTED
-                    }),
-                );
-            }
-        });
-        let h = (ui.available_height() - 44.).clamp(52., 102.);
+        self.cue_controls(ui);
+        let h = (ui.available_height() - 44.).max(48.);
         ScrollArea::vertical()
             .id_salt("edit-text")
             .max_height(h)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let font = self.prefs.editor_font();
+                let mut layout = |ui: &Ui, s: &str, width: f32| {
+                    ui.fonts(|f| f.layout_job(markup::highlight(s, font.clone(), width)))
+                };
                 let out = TextEdit::multiline(&mut self.text)
                     .id_salt(("cue", self.selected))
                     .desired_width(f32::INFINITY)
-                    .font(self.prefs.editor_font())
+                    .font(font.clone())
+                    .layouter(&mut layout)
                     .margin(Margin::symmetric(9, 7))
                     .hint_text("Текст реплики или разметка ASS")
                     .min_size(vec2(ui.available_width(), h))
                     .desired_rows(2)
                     .show(ui);
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(Id::new("kadr-cue-text"), out.response.id));
                 if out.response.changed() {
                     self.dirty = true;
                 }
@@ -175,15 +209,13 @@ impl Studio {
                     self.format_run(&format!("{{\\{tag}1}}"), &format!("{{\\{tag}0}}"));
                 }
             }
-            ui.separator();
-            let mut color = self.ink;
-            if ui
-                .color_edit_button_srgb(&mut color)
-                .on_hover_text("Цвет выделения или всей реплики")
-                .changed()
-            {
-                self.ink = color;
+            if ui.button(RichText::new("fn").monospace().color(ACCENT)).on_hover_text("Шрифт · выберите начертание для выделения или всей реплики").clicked(){
+                self.font_picker.open(&self.text,&self.fonts,&self.style,&self.doc);
             }
+            ui.separator();
+            let [r,g,b]=self.ink;
+            let mut color=[r,g,b,255];
+            if colour_button(ui,&mut color,eyedropper::Target::Ink).on_hover_text("Палитра и пипетка с кадра").changed(){self.ink=[color[0],color[1],color[2]];}
             if ui
                 .add(Button::new("Цвет").frame(false))
                 .on_hover_text("Применить выбранный цвет")
@@ -192,15 +224,13 @@ impl Studio {
                 let [r, g, b] = self.ink;
                 self.format_run(&format!("{{\\1c&H{b:02X}{g:02X}{r:02X}&}}"), "{\\1c}");
             }
+            ui.separator();
+            self.effects_button(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_enabled_ui(self.dirty, |ui| {
-                    if primary(ui, "Применить") {
-                        self.apply();
-                    }
-                    if ui.add(Button::new("Сбросить").frame(false)).clicked() {
-                        self.reload();
-                    }
+                ui.add_enabled_ui(self.dirty && self.submitting.is_none(), |ui| {
+                    if ui.button("Сбросить").on_hover_text("Отменить ввод до автоматического применения").clicked() {self.reload();}
                 });
+                if ui.available_width()>57. {ui.label(label(if self.dirty {"Ввод…"} else {"Авто"})).on_hover_text("Правки применяются после паузы или при смене строки. Ctrl+Enter — сразу. Ctrl+S — сохранить файл.");}
             });
         });
     }
@@ -226,14 +256,19 @@ impl Studio {
             self.fail("Выделение пересекает границу тега ASS");
             return;
         }
-        self.text.insert_str(end, right);
+        if start != end {
+            self.text.insert_str(end, right);
+        }
         self.text.insert_str(start, left);
         self.selection = (0, 0);
         self.dirty = true;
     }
     fn transcript(&mut self, ui: &mut Ui) {
         let h = ui.available_height();
-        let size = vec2(ui.available_width(), (h - 195.).max(122.));
+        ui.spacing_mut().item_spacing.y = 0.;
+        let max = (h - 120.).max(155.);
+        let height = self.edit_height.clamp(155., max);
+        let size = vec2(ui.available_width(), (h - height - 10.).max(60.));
         match grid::show(
             ui,
             size,
@@ -259,7 +294,29 @@ impl Studio {
             }
             None => {}
         }
-        ui.separator();
+        let (r, response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 10.), Sense::click_and_drag());
+        let response=response.on_hover_cursor(CursorIcon::ResizeVertical).on_hover_text("Тяните вверх или вниз для изменения высоты редактора. Двойной щелчок сбрасывает высоту.");
+        if response.dragged() {
+            self.edit_height = (height - response.drag_delta().y).clamp(155., max);
+        }
+        if response.double_clicked() {
+            self.edit_height = 190.;
+        }
+        #[cfg(feature = "smoke")]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(Id::new("divider-center"), r.center()));
+        let hot = response.hovered() || response.dragged();
+        ui.painter().hline(
+            r.x_range(),
+            r.center().y,
+            Stroke::new(1_f32, if hot { ACCENT } else { EDGE }),
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(r.center(), vec2(52., 4.)),
+            2,
+            if hot { ACCENT } else { MUTED },
+        );
         Frame::new()
             .inner_margin(Margin::symmetric(10, 2))
             .show(ui, |ui| self.editor(ui));
@@ -280,7 +337,8 @@ impl Studio {
                             texture.size()[0],
                             texture.size()[1],
                             self.frame
-                        )));
+                        )))
+                        .on_hover_text("Ctrl + колесо над видео — сменить кадр. Колесо — масштаб.");
                     }
                 });
             });
@@ -294,18 +352,34 @@ impl Studio {
         {
             row["style_data"] = style.clone();
         }
-        let res = [
-            self.doc["play_res_x"].as_f64().unwrap_or(1280.) as f32,
-            self.doc["play_res_y"].as_f64().unwrap_or(720.) as f32,
-        ];
-        let active = self.host.get("Kadr.Draft") == 0
-            && !self.playing
-            && !self.dirty
-            && row["comment"] != true
-            && row["start_ms"].as_i64().unwrap_or(0) <= self.time
-            && self.time < row["end_ms"].as_i64().unwrap_or(0);
+        let res = canvas::play_res(&self.doc);
+        let reason = if self.host.get("Kadr.Draft") != 0 {
+            "Активен черновик агента"
+        } else if self.playing {
+            "Поставьте видео на паузу"
+        } else if self.dirty {
+            "Идёт редактирование текста"
+        } else if row["comment"] == true {
+            "Комментарий не отображается"
+        } else if row["start_ms"].as_i64().unwrap_or(0) > self.time
+            || row["end_ms"].as_i64().unwrap_or(0) <= self.time
+        {
+            "Нажмите на строку, чтобы перейти к реплике"
+        } else {
+            ""
+        };
+        let active = reason.is_empty() && !eyedropper::active(ui.ctx());
+        if row.is_object() {
+            row["time_ms"] = json!(self.time);
+            row["layout_res_y"] = self.doc["script_info"]["LayoutResY"].clone();
+            row["live_preview"] = json!(self.live_preview);
+            if !reason.is_empty() {
+                row["inactive_reason"] = json!(reason);
+            }
+        }
         let size = vec2(ui.available_width(), (ui.available_height() - 52.).max(40.));
         let before = ui.cursor().min;
+        self.frame_wheel(ui, Rect::from_min_size(before, size));
         if let Some(edit) = canvas::show(
             ui,
             size,
@@ -315,7 +389,26 @@ impl Studio {
             active,
             &mut self.canvas,
         ) {
+            self.last_draft = Value::Null;
             self.send("edit", edit);
+        } else if !self.locked && !self.fetching && self.video() {
+            if self.canvas.is_dragging() && active {
+                if let Some(draft) = self.canvas.draft() {
+                    if draft != self.last_draft {
+                        self.send(
+                            "player",
+                            json!({"action":"status","image":true,"visual":draft}),
+                        );
+                        if self.fetching {
+                            self.last_draft = draft;
+                        }
+                    }
+                }
+            } else if self.live_preview || !self.last_draft.is_null() {
+                self.last_draft = Value::Null;
+                self.live_preview = false;
+                self.player("status", 0);
+            }
         }
         if !self.video() && size.y > 170. {
             let r = Rect::from_center_size(before + size / 2. + vec2(0., 51.), vec2(154., 36.));
@@ -504,16 +597,19 @@ impl eframe::App for Studio {
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        self.update_eyedropper(ctx);
         if !self.cjk_checked && self.dirty && cjk(&self.text) {
             self.ensure_cjk(ctx);
         }
         self.lifecycle(ctx);
         #[cfg(feature = "smoke")]
         self.smoke(ctx);
-        let enabled = !self.dialog_open()
+        let enabled = !eyedropper::active(ctx)
+            && !self.dialog_open()
             && self.search.is_none()
             && !self.classic
-            && !self.locked
+            && (!self.locked || self.submitting.is_some())
+            && self.after.is_none()
             && !self.whisper
             && !self.confirm
             && !self.closing
@@ -530,6 +626,9 @@ impl eframe::App for Studio {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter)) {
                 self.apply();
             }
+            if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
+                self.save();
+            }
             if !ctx.wants_keyboard_input() {
                 if ctx.input(|i| i.key_pressed(Key::Space)) {
                     self.toggle();
@@ -539,9 +638,7 @@ impl eframe::App for Studio {
                         self.player("step", n);
                     }
                 }
-                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
-                    self.save();
-                }
+
                 if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Z)) {
                     self.send("editor_undo", json!({}));
                 }
@@ -664,11 +761,17 @@ impl eframe::App for Studio {
         CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin::symmetric(4, 6)))
             .show(ctx, |ui| {
-                if !enabled || !self.connected {
+                if (!enabled && !eyedropper::active(ctx)) || !self.connected {
                     ui.disable()
                 }
                 self.preview(ui);
             });
+        self.draw_extra(ctx);
+        if let Some(name) = self.font_picker.show(ctx, &self.fonts) {
+            self.format_run(&format!("{{\\fn{name}}}"), "{\\fn}");
+        }
+        self.auto_edit(ctx);
+        self.cue_requests(ctx);
         self.dialogs(ctx);
         self.draw_dialogs(ctx);
         self.draw_panel(ctx);
@@ -676,7 +779,7 @@ impl eframe::App for Studio {
         self.draw_preferences(ctx);
         self.draw_media(ctx);
         self.action_search(ctx);
-        if let Some(args) = self.styles.show(ctx, &self.doc) {
+        if let Some(args) = self.styles.show(ctx, &self.doc, &self.fonts) {
             self.send("style", args);
         }
     }

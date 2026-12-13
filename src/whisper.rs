@@ -38,6 +38,8 @@ pub fn tool() -> Value {
             "vad_samples_overlap":{"type":"number","minimum":0,"maximum":5,"default":0.1,"description":"Overlap between detected segments in seconds."},
             "language":{"type":"string","pattern":"^(auto|[a-zA-Z]{2,3})$","default":"auto"},
             "translate":{"type":"boolean","default":false},
+            "backend":{"type":"string","enum":["auto","cpu","vulkan"],"default":"auto","description":"Bundled Windows auto tries Vulkan then CPU within one timeout. Explicit vulkan requires a confirmed GPU. Custom CLI keeps its defaults in auto."},
+            "gpu_device":{"type":"integer","minimum":0,"maximum":255,"default":0,"description":"Zero-based Vulkan device index, ignored on CPU."},
             "threads":{"type":"integer","minimum":1,"maximum":32},
             "timeout_sec":{"type":"integer","minimum":1,"maximum":7200,"default":600},
             "output_path":{"type":"string","minLength":1}
@@ -273,10 +275,131 @@ fn executable() -> Res<PathBuf> {
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Auto,
+    Cpu,
+    Vulkan,
+}
+fn backend_options(a: &Value) -> Res<(Backend, u8)> {
+    let backend = match a.get("backend") {
+        None => Backend::Auto,
+        Some(v) => match v.as_str() {
+            Some("auto") => Backend::Auto,
+            Some("cpu") => Backend::Cpu,
+            Some("vulkan") => Backend::Vulkan,
+            _ => return Err("Expected backend auto, cpu or vulkan".into()),
+        },
+    };
+    let index = a
+        .get("gpu_device")
+        .map_or(Some(0), Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .ok_or("gpu_device must be an integer in 0..=255")?;
+    Ok((backend, index))
+}
+
+fn vulkan_executable() -> Res<PathBuf> {
+    if !cfg!(windows) {
+        return Err("Bundled Vulkan requires Windows".into());
+    }
+    let path = env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("whisper-vulkan.exe");
+    if !path.is_file() {
+        return Err("Missing whisper-vulkan.exe next to the server".into());
+    }
+    if !env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .is_some_and(|p| p.is_absolute() && p.join("System32").join("vulkan-1.dll").is_file())
+    {
+        return Err(
+            "Missing System32/vulkan-1.dll. Install a Vulkan-capable graphics driver.".into(),
+        );
+    }
+    Ok(path)
+}
+
+fn confirmed_device(log: &str) -> Res<String> {
+    // A successful CLI exit is not enough: ggml may silently switch to CPU.
+    log.lines()
+        .find_map(|line| {
+            line.strip_prefix("KADR_VULKAN=")
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 512 && !s.chars().any(char::is_control))
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            "Vulkan GPU initialization not confirmed (missing KADR_VULKAN marker)".into()
+        })
+}
+
+struct Transcript {
+    srt: String,
+    backend: &'static str,
+    device: Option<String>,
+    fallback_reason: Option<String>,
+}
+
+// Reuse validated audio/model/VAD arguments, never the temporary files from a
+// failed GPU run. An external CLI keeps control of acceleration in auto mode.
+fn infer(
+    mut cpu: Command,
+    options: (Backend, u8),
+    bundled: bool,
+    gpu: impl FnOnce() -> Res<PathBuf>,
+    deadline: Instant,
+) -> Res<Transcript> {
+    let (backend, index) = options;
+    let mut fallback_reason = None;
+    if backend == Backend::Vulkan || (backend == Backend::Auto && bundled) {
+        let attempt = gpu().and_then(|path| {
+            let mut cmd = Command::new(path);
+            cmd.args(cpu.get_args()).arg("-dev").arg(index.to_string());
+            execute(&mut cmd, deadline, true)
+        });
+        match attempt {
+            Ok((srt, device)) => {
+                return Ok(Transcript {
+                    srt,
+                    backend: "vulkan",
+                    device,
+                    fallback_reason: None,
+                })
+            }
+            Err(reason) if backend == Backend::Vulkan => {
+                return Err(format!("Vulkan device {index}: {reason}"))
+            }
+            Err(reason) => fallback_reason = Some(reason),
+        }
+    }
+    let custom = backend == Backend::Auto && !bundled;
+    if !custom {
+        cpu.arg("-ng");
+    }
+    let (srt, _) = execute(&mut cpu, deadline, false).map_err(|e| match &fallback_reason {
+        Some(reason) => format!("Vulkan: {reason}. CPU: {e}"),
+        None => e,
+    })?;
+    Ok(Transcript {
+        srt,
+        backend: if custom { "custom" } else { "cpu" },
+        device: None,
+        fallback_reason,
+    })
+}
+
 fn bounded_read(path: &Path, max: u64) -> Res<String> {
-    let mut text = String::new();
+    String::from_utf8(bounded_bytes(path, max)?).map_err(|e| format!("Invalid SRT encoding: {e}"))
+}
+// Windows drivers and the CLI can mix local code pages and UTF-8 in stderr.
+fn diagnostics(path: &Path) -> Res<String> {
+    Ok(String::from_utf8_lossy(&bounded_bytes(path, MAX_LOG)?).into_owned())
+}
+fn bounded_bytes(path: &Path, max: u64) -> Res<Vec<u8>> {
+    let mut text = Vec::new();
     File::open(path)
-        .and_then(|f| f.take(max + 1).read_to_string(&mut text))
+        .and_then(|f| f.take(max + 1).read_to_end(&mut text))
         .map_err(|e| format!("Cannot read whisper output: {e}"))?;
     if text.len() as u64 > max {
         return Err("Whisper output too large".into());
@@ -291,7 +414,11 @@ fn save(path: &Path, text: &str) -> Res<()> {
         .map_err(|e| format!("Cannot create new SRT: {e}"))?;
     Ok(())
 }
-fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
+fn execute(
+    cmd: &mut Command,
+    deadline: Instant,
+    require_gpu: bool,
+) -> Res<(String, Option<String>)> {
     let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
     let log = tmp.path().join("log");
     let out = tmp.path().join("result.srt");
@@ -306,7 +433,9 @@ fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     }
-    let start = Instant::now();
+    if Instant::now() >= deadline {
+        return Err("whisper-cli timed out".into());
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Cannot start whisper-cli: {e}"))?;
@@ -314,7 +443,7 @@ fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
         let error = match child.try_wait() {
             Ok(Some(status)) => break status,
             Err(e) => format!("Cannot wait for whisper-cli: {e}"),
-            Ok(None) if start.elapsed() >= timeout => "whisper-cli timed out".into(),
+            Ok(None) if Instant::now() >= deadline => "whisper-cli timed out".into(),
             Ok(None)
                 if fs::metadata(&out).is_ok_and(|m| m.len() > MAX_SRT)
                     || fs::metadata(&log).is_ok_and(|m| m.len() > MAX_LOG) =>
@@ -322,7 +451,10 @@ fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
                 "whisper-cli exceeded output limits".into()
             }
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(
+                    Duration::from_millis(50)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
                 continue;
             }
         };
@@ -331,7 +463,7 @@ fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
         return Err(error);
     };
     if !status.success() || !out.is_file() {
-        let detail = bounded_read(&log, MAX_LOG).unwrap_or_default();
+        let detail = diagnostics(&log).unwrap_or_default();
         let start = detail.char_indices().rev().nth(1199).map_or(0, |(i, _)| i);
         return Err(format!(
             "No successful whisper-cli result ({status}): {}",
@@ -342,7 +474,12 @@ fn execute(cmd: &mut Command, timeout: Duration) -> Res<String> {
     if !srt.trim().is_empty() && !srt.contains(" --> ") {
         return Err("Invalid SRT output".into());
     }
-    Ok(srt)
+    let device = if require_gpu {
+        Some(confirmed_device(&diagnostics(&log)?)?)
+    } else {
+        None
+    };
+    Ok((srt, device))
 }
 pub fn run(a: &Value) -> Res<Value> {
     transcribe(a, executable)
@@ -371,6 +508,7 @@ fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
         32,
     )?;
     let timeout = number(a, "timeout_sec", 600, 7200)?;
+    let options = backend_options(a)?;
     let output = a
         .get("output_path")
         .map(|_| file_path(a, "output_path", "srt"))
@@ -385,7 +523,11 @@ fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
     }
     let duration_ms = check_wav(&wav)?;
     check_model(&model, false)?;
-    let mut cmd = Command::new(cli()?);
+    let exe = cli()?;
+    let bundled = cfg!(windows)
+        && env::var_os("KADR_WHISPER_CLI").is_none()
+        && env::current_exe().is_ok_and(|p| p.with_file_name(CLI) == exe);
+    let mut cmd = Command::new(exe);
     cmd.arg("-m")
         .arg(&model)
         .arg("-f")
@@ -398,18 +540,133 @@ fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
         cmd.arg("-tr");
     }
     let vad_model = configure_vad(&mut cmd, a, &dirs)?;
-    let srt = execute(&mut cmd, Duration::from_secs(timeout))?;
+    let Transcript {
+        srt,
+        backend,
+        device,
+        fallback_reason,
+    } = infer(
+        cmd,
+        options,
+        bundled,
+        vulkan_executable,
+        Instant::now() + Duration::from_secs(timeout),
+    )?;
     if let Some(path) = &output {
         save(path, &srt)?
     }
     Ok(
-        json!({"srt":srt,"model_path":model,"vad":vad_model.is_some(),"vad_model_path":vad_model,"output_path":output,"language":language,"translate":translate,"duration_ms":duration_ms}),
+        json!({"srt":srt,"backend":backend,"device":device,"fallback_reason":fallback_reason,"model_path":model,"vad":vad_model.is_some(),"vad_model_path":vad_model,"output_path":output,"language":language,"translate":translate,"duration_ms":duration_ms}),
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn device_indexes_and_exact_confirmation() {
+        assert_eq!(backend_options(&json!({})).unwrap(), (Backend::Auto, 0));
+        assert_eq!(
+            backend_options(&json!({"backend":"vulkan","gpu_device":255})).unwrap(),
+            (Backend::Vulkan, 255)
+        );
+        assert_eq!(
+            backend_options(&json!({"backend":"cpu","gpu_device":0})).unwrap(),
+            (Backend::Cpu, 0)
+        );
+        for s in [
+            "KADR_VULKAN=   \n",
+            "error: KADR_VULKAN=bogus",
+            "KADR_DEVICE=AMD",
+            "",
+        ] {
+            assert!(confirmed_device(s).is_err());
+        }
+        assert_eq!(
+            confirmed_device("debug\nKADR_VULKAN=Графика 1\r\n").unwrap(),
+            "Графика 1"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_vulkan_fallback_and_custom_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            fs::write(&p, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+            p
+        };
+        let cpu = script(
+            "cpu",
+            r#"[ "$1" = "-ng" ]
+printf "00:00:00,000 --> 00:00:01,000\nCPU" >result.srt"#,
+        );
+        let gpu = script(
+            "gpu",
+            r#"[ "$1" = "-dev" ] && [ "$2" = "0" ] || exit 4
+echo 'KADR_VULKAN=Test adapter' >&2
+printf "00:00:00,000 --> 00:00:01,000\nGPU" >result.srt"#,
+        );
+        let silent = script(
+            "silent",
+            r#"printf "00:00:00,000 --> 00:00:01,000\nSilent" >result.srt"#,
+        );
+        let custom = script(
+            "custom",
+            r#"[ "$1" = "-np" ]
+: >result.srt"#,
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let run = |mode, index, path: &Path| {
+            infer(
+                Command::new(&cpu),
+                (mode, index),
+                true,
+                || Ok(path.to_owned()),
+                deadline,
+            )
+        };
+        for mode in [Backend::Auto, Backend::Vulkan] {
+            let result = run(mode, 0, &gpu).unwrap();
+            assert_eq!(result.backend, "vulkan");
+            assert_eq!(result.device.as_deref(), Some("Test adapter"));
+            assert!(result.fallback_reason.is_none());
+            assert!(result.srt.ends_with("GPU"));
+        }
+        for (index, path) in [(0, &silent), (1, &gpu)] {
+            assert!(run(Backend::Vulkan, index, path).is_err());
+            let result = run(Backend::Auto, index, path).unwrap();
+            assert_eq!(result.backend, "cpu");
+            assert!(result.srt.ends_with("CPU"));
+            assert!(result.device.is_none() && result.fallback_reason.is_some());
+        }
+        let never = || panic!("unexpected GPU attempt");
+        let result = infer(
+            Command::new(&custom),
+            (Backend::Auto, 0),
+            false,
+            never,
+            deadline,
+        )
+        .unwrap();
+        assert_eq!(result.backend, "custom");
+        let result = infer(Command::new(&cpu), (Backend::Cpu, 0), true, never, deadline).unwrap();
+        assert_eq!(result.backend, "cpu");
+        assert!(result.fallback_reason.is_none());
+        let slow = script("sleep", "exec sleep 3");
+        let result = infer(
+            Command::new(&cpu),
+            (Backend::Auto, 0),
+            true,
+            || Ok(slow),
+            Instant::now() + Duration::from_millis(100),
+        );
+        assert!(result.err().unwrap().contains("timed out"));
+    }
+
     fn wav() -> Vec<u8> {
         let mut v = b"RIFF".to_vec();
         v.extend(68u32.to_le_bytes());
@@ -439,6 +696,11 @@ mod tests {
         assert!(transcribe(&base, never).unwrap_err().contains("GGML"));
         fs::write(&model, b"lmggwhisper-header").unwrap();
         for (k, v) in [
+            ("backend", json!("cuda")),
+            ("backend", Value::Null),
+            ("gpu_device", json!(-1)),
+            ("gpu_device", json!(256)),
+            ("gpu_device", json!(1.5)),
             ("language", json!("ja -m a")),
             ("timeout_sec", json!(0)),
             ("threads", json!(33)),

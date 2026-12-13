@@ -63,6 +63,7 @@ enum Scope {
 #[derive(Default)]
 pub struct Dialogs {
     mode: Mode,
+    picker: crate::fonts::FontPicker,
     scope: Scope,
     query: String,
     replace: String,
@@ -375,7 +376,13 @@ impl Studio {
         true
     }
     pub(crate) fn draw_dialogs(&mut self, ctx: &Context) {
-        if !self.tools.is_open() {
+        if !self.tools.is_open() || crate::eyedropper::active(ctx) {
+            return;
+        }
+        if self.tools.picker.is_open() {
+            if let Some(name) = self.tools.picker.show(ctx, &self.fonts) {
+                self.tools.value = name
+            }
             return;
         }
         let mut open = true;
@@ -515,6 +522,9 @@ impl Dialogs {
         } else {
             None
         }
+    }
+    pub(crate) fn sample_colour(&mut self, rgb: [u8; 3]) {
+        self.colour = rgb;
     }
     pub fn is_open(&self) -> bool {
         self.mode != Mode::Closed
@@ -1032,7 +1042,17 @@ impl Dialogs {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.color_edit_button_srgb(&mut self.colour);
+                    let [r, g, b] = self.colour;
+                    let mut rgba = [r, g, b, 255];
+                    if crate::workspace::colour_button(
+                        ui,
+                        &mut rgba,
+                        crate::eyedropper::Target::Dialog,
+                    )
+                    .changed()
+                    {
+                        self.colour = [rgba[0], rgba[1], rgba[2]];
+                    }
                     let [r, g, b] = self.colour;
                     ui.monospace(format!("#{r:02X}{g:02X}{b:02X}"));
                     label(ui, "Вставить цвет в начальный блок ASS.");
@@ -1042,21 +1062,14 @@ impl Dialogs {
                 ui.horizontal(|ui| {
                     ui.label("Шрифт");
                     ui.add(TextEdit::singleline(&mut self.value).desired_width(268.));
+                    if ui.button("Выбрать…").clicked() {
+                        let sample = rows.get(selected).map_or("", |r| text(r, "text"));
+                        self.picker.start(sample, fonts, &self.value);
+                    }
                     if ui.button("Очистить").clicked() {
                         self.value.clear();
                     }
                 });
-                let q = self.value.to_lowercase();
-                ScrollArea::vertical()
-                    .id_salt("fonts")
-                    .max_height(154.)
-                    .show(ui, |ui| {
-                        for f in fonts.iter().filter(|s| s.to_lowercase().contains(&q)) {
-                            if ui.selectable_label(self.value == *f, f).clicked() {
-                                self.value = f.clone();
-                            }
-                        }
-                    });
                 label(ui, "Шрифт будет задан тегом в начале каждой реплики.");
                 enabled &= !self.value.trim().is_empty() && !self.value.contains(['{', '}', '\\']);
             }

@@ -31,7 +31,9 @@ pub(crate) enum Panel {
 }
 impl Studio {
     pub(crate) fn dialog_open(&self) -> bool {
-        self.prefs.is_open()
+        self.extra.is_open()
+            || self.font_picker.is_open()
+            || self.prefs.is_open()
             || self.styles.is_open()
             || self.spelling.is_open()
             || self.tools.is_open()
@@ -97,10 +99,10 @@ impl Studio {
             return true;
         }
         if self.dirty && key != "app/about" {
-            self.fail("Примените правку текста или сбросьте изменения");
+            self.defer(crate::After::Route(key.into()));
             return true;
         }
-        if self.open_dialog(key) || self.media_action(key) {
+        if self.extra_action(key) || self.open_dialog(key) || self.media_action(key) {
             return true;
         }
         match key {

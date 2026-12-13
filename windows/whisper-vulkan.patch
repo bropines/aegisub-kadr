@@ -1,0 +1,26 @@
+diff --git a/examples/cli/cli.cpp b/examples/cli/cli.cpp
+index ccde384..b024c97 100644
+--- a/examples/cli/cli.cpp
++++ b/examples/cli/cli.cpp
+@@ -996,0 +997 @@ static void cb_log_disable(enum ggml_log_level , const char * , void * ) { }
++#include "ggml-backend.h"
+@@ -997,0 +999,11 @@ int main(int argc, char ** argv) {
++    if (argc == 2 && std::string(argv[1]) == "--kadr-devices") {
++        ggml_backend_load_all();
++        for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
++            auto device = ggml_backend_dev_get(i);
++            auto type = ggml_backend_dev_type(device);
++            if (type == GGML_BACKEND_DEVICE_TYPE_GPU || type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
++                printf("KADR_DEVICE=%s\n", ggml_backend_dev_description(device));
++            }
++        }
++        return 0;
++    }
+diff --git a/src/whisper.cpp b/src/whisper.cpp
+index 5979ba0..939da95 100644
+--- a/src/whisper.cpp
++++ b/src/whisper.cpp
+@@ -1311,0 +1312,3 @@ static ggml_backend_t whisper_backend_init_gpu(const whisper_context_params & pa
++    if (result) {
++        fprintf(stderr, "KADR_VULKAN=%s\n", ggml_backend_dev_description(dev));
++    }

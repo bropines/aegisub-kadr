@@ -1,7 +1,45 @@
 use super::*;
 static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(90);
+thread_local! {
+    static POINTER: std::cell::Cell<Pos2> = const {std::cell::Cell::new(Pos2::ZERO)};
+    static EXPECTED: std::cell::Cell<[u8;3]> = const {std::cell::Cell::new([0;3])};
+}
 pub fn input(input: &mut RawInput) {
     let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if matches!(stage, 60..=62) {
+        let pos = POINTER.get() - vec2(0., if stage == 60 { 0. } else { 60. });
+        input.events.push(Event::PointerMoved(pos));
+        if stage != 61 {
+            input.events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: stage == 60,
+                modifiers: Default::default(),
+            });
+        }
+    }
+    static SCROLLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if stage == 64 && !SCROLLED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        input.events.push(Event::PointerMoved(pos2(324., 205.)));
+        input.events.push(Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0., -1.),
+            modifiers: Modifiers::CTRL,
+        });
+    }
+    if stage == 55 {
+        input.events.push(Event::PointerMoved(POINTER.get()));
+    }
+    if matches!(stage, 47 | 48 | 52 | 53 | 56 | 57) {
+        let pos = POINTER.get();
+        input.events.push(Event::PointerMoved(pos));
+        input.events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: matches!(stage, 47 | 52 | 56),
+            modifiers: Default::default(),
+        });
+    }
     if matches!(stage, 30 | 31 | 34 | 35) {
         let pos = pos2(129., 58.);
         input.events.push(Event::PointerMoved(pos));
@@ -103,10 +141,12 @@ impl Studio {
                 .unwrap();
                 self.text = "Тест Studio".into();
                 self.dirty = true;
-                self.apply();
+                self.select(1);
             }
             5 => {
-                assert_eq!(self.text, "Тест Studio");
+                assert_eq!(self.selected, 1);
+                assert_eq!(self.rows[0]["text"], "Тест Studio");
+                self.select(0);
                 self.send("editor_undo", json!({}));
             }
             6 => {
@@ -119,7 +159,7 @@ impl Studio {
             }
             8 => {
                 if std::path::Path::new(&self.model).is_file() {
-                    self.send("transcribe",json!({"model":self.model,"language":"en","vad":true,"path":format!("{}.srt",args[3])}));
+                    self.send("transcribe",json!({"model":self.model,"language":"en","vad":true,"backend":std::env::var("KADR_TEST_WHISPER_BACKEND").unwrap_or("auto".into()),"gpu_device":std::env::var("KADR_TEST_GPU_DEVICE").ok().and_then(|v|v.parse::<u8>().ok()).unwrap_or(0),"path":format!("{}.srt",args[3])}));
                 }
             }
             9 => {
@@ -267,6 +307,133 @@ impl Studio {
             44 => {
                 assert_eq!(self.doc["snapshot"]["media"]["width"], 640);
                 assert_eq!(self.texture.as_ref().unwrap().size(), [640, 360]);
+            }
+            45 => eyedropper::smoke_begin(ctx, eyedropper::Target::Ink),
+            46 | 51 => {
+                let Some((point, rgb)) = eyedropper::smoke_sample(ctx) else {
+                    return;
+                };
+                assert_ne!(
+                    rgb, [255; 3],
+                    "Expected dummy frame background, not white text"
+                );
+                POINTER.set(point);
+                EXPECTED.set(rgb);
+            }
+            47 | 48 | 52 | 53 | 56 | 57 => {} // raw_input_hook sends press and release
+            49 => {
+                assert!(!eyedropper::active(ctx));
+                assert_eq!(self.ink, EXPECTED.get());
+                eprintln!("Studio eyedropper ink RGB {:?}", self.ink);
+                self.styles.open(&self.doc, &self.style);
+            }
+            50 => eyedropper::smoke_begin(ctx, eyedropper::Target::Style("PrimaryColour")),
+            54 => {
+                assert!(!eyedropper::active(ctx));
+                assert!(self.styles.is_open());
+                POINTER.set(
+                    ctx.data(|d| d.get_temp::<(Pos2, bool)>(Id::new("style-apply")))
+                        .unwrap()
+                        .0,
+                );
+            }
+            55 => {
+                // Click Apply in the restored style window, relative to its live bounds.
+                let (pos, enabled) = ctx
+                    .data(|d| d.get_temp::<(Pos2, bool)>(Id::new("style-apply")))
+                    .unwrap();
+                assert!(enabled, "Style apply disabled");
+                if POINTER.get() != pos {
+                    POINTER.set(pos);
+                    return;
+                }
+            }
+            58 => {
+                assert!(!self.styles.is_open(), "Sampled style did not apply");
+                let style = self.doc["styles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["Name"] == self.style)
+                    .unwrap();
+                let raw = style["PrimaryColour"].as_str().unwrap();
+                let [r, g, b, _] =
+                    u32::from_str_radix(raw.trim_start_matches("&H").trim_end_matches('&'), 16)
+                        .unwrap()
+                        .to_le_bytes();
+                assert_eq!([r, g, b], EXPECTED.get(), "Style primary colour {raw}");
+                eprintln!("Studio eyedropper style RGB {:?}", [r, g, b]);
+                self.send("editor_undo", json!({}));
+            }
+            59 => {
+                POINTER.set(
+                    ctx.data(|d| d.get_temp::<Pos2>(Id::new("divider-center")))
+                        .unwrap(),
+                );
+                self.cue_time.request_frames();
+            }
+            60..=62 => {}
+            63 => {
+                assert!(
+                    self.edit_height > 225.,
+                    "divider height {}",
+                    self.edit_height
+                );
+                assert!(self.cue_time.frames);
+                self.player("seek", 0);
+            }
+            64 => {
+                assert_eq!(self.frame, 0);
+            }
+            65 => {
+                assert_eq!(self.frame, 1);
+                self.select(0);
+            }
+            66 => {
+                self.text = r"{\fnArial\fs45\bord2\move(10,20,400,320)}Тест Studio".into();
+                self.dirty = true;
+            }
+            67 => {
+                if self.dirty {
+                    return;
+                }
+                assert_eq!(self.rows[0]["text"], self.text);
+                self.send("player",json!({"action":"status","image":true,"visual":{"id":1,"text":"preview","raw":true}}));
+            }
+            68 => {
+                assert!(self.live_preview);
+                assert_eq!(self.rows[0]["text"], self.text);
+                eprintln!("Studio split, auto-apply, frame wheel, live preview OK");
+            }
+            69 => {
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
+            }
+            71 => self.save(),
+            70 => {
+                let Some(img) = ctx.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let Event::Screenshot { image, .. } = e {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    })
+                }) else {
+                    return;
+                };
+                let bytes = img
+                    .pixels
+                    .iter()
+                    .flat_map(|p| p.to_array())
+                    .collect::<Vec<_>>();
+                image::save_buffer(
+                    format!("{}.frame.png", args[3]),
+                    &bytes,
+                    img.width() as u32,
+                    img.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
             }
             _ => {
                 if !self.quitting {

@@ -3,8 +3,22 @@ mod actions;
 mod backend;
 mod canvas;
 mod controls;
+mod cue_time;
 mod dialogs;
+mod effects;
+mod extra;
+mod eyedropper;
+mod fonts;
 mod grid;
+mod markup;
+
+enum After {
+    Select(usize),
+    Save,
+    Send(String, Value),
+    Action(usize),
+    Route(String),
+}
 mod host;
 mod media;
 mod panels;
@@ -137,6 +151,16 @@ struct Studio {
     text: String,
     style: String,
     dirty: bool,
+    edit_height: f32,
+    cue_time: cue_time::CueTime,
+    next_time: i64,
+    extra: extra::Extra,
+    font_picker: fonts::FontPicker,
+    after: Option<After>,
+    submitting: Option<u64>,
+    idle: Option<(u64, Option<Instant>)>,
+    live_preview: bool,
+    last_draft: Value,
     confirm: bool,
     closing: bool,
     connected: bool,
@@ -200,6 +224,16 @@ impl Studio {
             text: String::new(),
             style: String::new(),
             dirty: false,
+            edit_height: 190.,
+            cue_time: Default::default(),
+            next_time: 0,
+            extra: Default::default(),
+            font_picker: Default::default(),
+            after: None,
+            submitting: None,
+            idle: None,
+            live_preview: false,
+            last_draft: Value::Null,
             confirm: false,
             closing: false,
             connected: false,
@@ -259,17 +293,66 @@ impl Studio {
         self.error = true;
         self.status = s.into();
     }
-    fn send(&mut self, op: &str, a: Value) {
-        if self.locked {
+    fn fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            &self.text,
+            &self.actor,
+            &self.start,
+            &self.end,
+            &self.style,
+            self.layer,
+            self.selected,
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+    fn defer(&mut self, a: After) {
+        if self.after.is_none() {
+            self.after = Some(a);
+        }
+        if self.submitting.is_none() {
+            self.apply();
+        }
+    }
+    fn auto_edit(&mut self, ctx: &Context) {
+        if !self.dirty
+            || self.locked
+            || self.closing
+            || self.quitting
+            || !self.connected
+            || self.host.get("Kadr.Update") != 0
+        {
             return;
         }
+        let key = self.fingerprint();
+        if self.idle.map(|v| v.0) != Some(key) {
+            self.idle = Some((key, Some(Instant::now() + Duration::from_millis(750))));
+        }
+        if let Some((_, Some(deadline))) = self.idle {
+            if Instant::now() >= deadline && !ctx.input(|i| i.pointer.any_down()) {
+                self.apply();
+            } else {
+                ctx.request_repaint_after(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(80)),
+                );
+            }
+        }
+    }
+    fn send(&mut self, op: &str, a: Value) {
         if self.dirty
             && !matches!(
                 op,
-                "player" | "wave" | "apply" | "audio_export" | "transcribe"
+                "cue_page" | "player" | "wave" | "apply" | "audio_export" | "transcribe"
             )
         {
-            self.fail("Сначала примените или отмените правку текста");
+            self.defer(After::Send(op.into(), a));
+            return;
+        }
+        if self.locked {
             return;
         }
         if op == "player" && a["action"] == "status" && self.fetching {
@@ -284,10 +367,10 @@ impl Studio {
             self.fetching = true
         }
         self.pending += 1;
-        if !matches!(op, "player" | "wave" | "select") {
+        if !matches!(op, "cue_page" | "player" | "wave" | "select") {
             self.locked = true;
         }
-        if !matches!(op, "player" | "wave" | "select") {
+        if !matches!(op, "cue_page" | "player" | "wave" | "select") {
             self.status = match op {
                 "transcribe" => "Распознаю речь локально…",
                 "audio_export" => "Записываю WAV…",
@@ -319,10 +402,11 @@ impl Studio {
         self.end = clock(row["end_ms"].as_i64().unwrap_or(0));
         self.selection = (0, 0);
         self.dirty = false;
+        self.idle = None;
     }
     fn select(&mut self, i: usize) {
         if self.dirty {
-            self.fail("Сначала примените или отмените правку текста");
+            self.defer(After::Select(i));
             return;
         }
         if let Some(line) = self.rows.get(i) {
@@ -337,7 +421,14 @@ impl Studio {
         }
     }
     fn apply(&mut self) {
-        if self.dirty {
+        if self.dirty && !self.locked {
+            let key = self.fingerprint();
+            self.idle = Some((key, None));
+            let next = self.after.take();
+            if self.host.get("Kadr.Update") != 0 {
+                self.fail("Есть внешние правки. Скопируйте текст перед обновлением.");
+                return;
+            }
             let (Some(a), Some(b)) = (controls::stamp(&self.start), controls::stamp(&self.end))
             else {
                 self.fail("Время должно быть в формате ЧЧ:ММ:СС.сс");
@@ -348,13 +439,17 @@ impl Studio {
                 return;
             }
             self.send("apply",json!({"id":self.selected+1,"raw":true,"text":self.text.replace("\n","\\N"),"style":self.style,"actor":self.actor,"layer":self.layer,"start_ms":a,"end_ms":b}));
+            if self.locked {
+                self.submitting = Some(key);
+                self.after = next;
+            }
         }
     }
     fn receive(&mut self, ctx: &Context) {
         while let Ok(update) = self.rx.try_recv() {
             self.pending = self.pending.saturating_sub(1);
             let op = update.op.as_str();
-            if !matches!(op, "player" | "wave" | "select") {
+            if !matches!(op, "cue_page" | "player" | "wave" | "select") {
                 self.locked = false;
             }
             if op == "player" {
@@ -363,9 +458,20 @@ impl Studio {
             if self.classic && matches!(op, "player" | "select") {
                 continue;
             }
+            let submitted = if op == "edit" {
+                self.submitting.take()
+            } else {
+                None
+            };
             let mut v = match update.result {
                 Ok(v) => v,
                 Err(e) => {
+                    if op == "cue_page" {
+                        self.cue_time = Default::default();
+                    }
+                    if submitted.is_some() {
+                        self.after = None;
+                    }
                     self.playing = false;
                     if e.contains("timeout") || e.contains("Нет ответа") {
                         self.connected = false;
@@ -375,8 +481,9 @@ impl Studio {
                 }
             };
             if let Some(img) = update.image {
-                self.canvas
-                    .set_source_size(img.width() as u32, img.height() as u32);
+                self.extra_source_size(img.width() as u32, img.height() as u32);
+                self.live_preview = v["visual"] == true;
+                let img = eyedropper::capture(ctx, img);
                 if let Some(t) = &mut self.texture {
                     t.set(img, TextureOptions::LINEAR)
                 } else {
@@ -384,10 +491,17 @@ impl Studio {
                 }
             }
             match op {
+                "cue_page" => {
+                    if let Err(e) = self.cue_time.page(&v, self.duration) {
+                        self.cue_time = Default::default();
+                        self.fail(&e);
+                    }
+                }
                 "media_read" => self.media.report = v,
                 "player" | "select" => {
                     if v.is_object() {
                         self.time = v["time_ms"].as_i64().unwrap_or(0);
+                        self.next_time = v["next_ms"].as_i64().unwrap_or(self.time + 10);
                         self.frame = v["frame"].as_i64().unwrap_or(0);
                         if self.duration == 0 {
                             self.timeline = Default::default();
@@ -421,7 +535,19 @@ impl Studio {
                     self.wave_retry =
                         (v["complete"] == false).then(|| Instant::now() + Duration::from_secs(3));
                 }
-                "transcribe" | "audio_export" | "export" | "extract" => {
+                "transcribe" => {
+                    self.status = format!(
+                        "SRT · {}   {}  {}",
+                        v["device"]
+                            .as_str()
+                            .or(v["backend"].as_str())
+                            .unwrap_or("Whisper"),
+                        v["output_path"].as_str().unwrap_or(""),
+                        v["fallback_reason"].as_str().unwrap_or("")
+                    );
+                    self.error = false;
+                }
+                "save_timing" | "audio_export" | "export" | "extract" => {
                     self.status = format!(
                         "Сохранено   {}",
                         v.as_str().or(v["path"].as_str()).unwrap_or("")
@@ -505,7 +631,12 @@ impl Studio {
                         _ => "Проект синхронизирован",
                     }
                     .into();
-                    self.reload();
+                    if let Some(key) = submitted {
+                        self.dirty = key != self.fingerprint();
+                        self.idle = None;
+                    } else {
+                        self.reload();
+                    }
                     self.grid
                         .refresh(&self.rows, self.focus.then_some(self.selected));
                     self.focus = false;
@@ -515,6 +646,18 @@ impl Studio {
                         .filter_map(|r| r["end_ms"].as_i64())
                         .max()
                         .unwrap_or(0);
+                    if media
+                        || matches!(
+                            op,
+                            "project_pull" | "studio_media" | "video_open" | "project_open"
+                        )
+                    {
+                        let reload = self.cue_time.frames;
+                        self.cue_time = Default::default();
+                        if reload && self.video() {
+                            self.cue_time.request_frames();
+                        }
+                    }
                     if media {
                         self.timeline = Default::default();
                         self.texture = None;
@@ -527,7 +670,24 @@ impl Studio {
                         self.canvas = Default::default();
                         self.wave_retry = None;
                     }
-                    self.player("status", 0);
+                    if submitted.is_some() && self.after.is_some() {
+                        if self.dirty {
+                            self.apply();
+                            continue;
+                        }
+                        match self.after.take().unwrap() {
+                            After::Select(i) => self.select(i),
+                            After::Save => self.save(),
+                            After::Send(op, a) => self.send(&op, a),
+                            After::Action(id) => self.run_action(id),
+                            After::Route(key) => {
+                                self.route_action(&key);
+                            }
+                        }
+                    }
+                    if !self.classic && self.pending == 0 {
+                        self.player("status", 0);
+                    }
                     if (media || reset) && !self.file("audio").is_empty() {
                         self.send("wave", json!({}));
                     }
@@ -558,7 +718,7 @@ impl Studio {
     }
     fn save(&mut self) {
         if self.dirty {
-            self.fail("Примените правку текста перед сохранением");
+            self.defer(After::Save);
             return;
         }
         if self.file("subtitle").is_empty() {

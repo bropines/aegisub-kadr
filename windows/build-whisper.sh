@@ -34,14 +34,17 @@ test -s package/licenses/miniaudio.txt
 cp /usr/share/doc/mingw-w64-common/copyright package/licenses/mingw-w64.txt
 cp /usr/share/doc/gcc-mingw-w64-x86-64-posix/copyright package/licenses/gcc-runtime.txt
 cp "$repo/docs/whisper.md" package/README-Whisper.md
-cmake -S source -B win -G Ninja -DCMAKE_SYSTEM_NAME=Windows \
+configure() {
+cmake -S source -B "$1" -G Ninja -DCMAKE_SYSTEM_NAME=Windows \
   -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix \
   -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix \
   -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
   -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp" \
   -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DGGML_NATIVE=OFF \
   -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DGGML_AVX2=OFF \
-  -DGGML_AVX=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF -DGGML_BMI2=OFF
+  -DGGML_AVX=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF -DGGML_BMI2=OFF "${@:2}"
+}
+configure win
 cmake --build win --target whisper-cli -j"${JOBS:-4}"
 x86_64-w64-mingw32-strip -o package/whisper-cli.exe win/bin/whisper-cli.exe
 x86_64-w64-mingw32-objdump -p package/whisper-cli.exe | awk '/DLL Name:/{ print tolower($3) }' > dependencies.txt
@@ -50,7 +53,31 @@ if grep -Ev '^(advapi32|kernel32|msvcrt)\.dll$' dependencies.txt; then
     echo 'Unexpected DLL dependency' >&2
     exit 1
 fi
-(cd package && sha256sum whisper-cli.exe "$model" "$vad" > SHA256SUMS)
+# Separate executable so systems with no Vulkan loader still run the CPU build.
+patch -d source -p1 < "$repo/windows/whisper-vulkan.patch"
+mkdir vksdk
+(
+  cd vksdk
+  apt-get download glslc libshaderc1 spirv-headers
+  for deb in *.deb; do dpkg-deb -x "$deb" .; done
+)
+sdk=$PWD/vksdk
+export LD_LIBRARY_PATH=$sdk/usr/lib/x86_64-linux-gnu
+cp -r /usr/include/{vulkan,vk_video} "$sdk/usr/include/"
+{ echo "LIBRARY vulkan-1.dll"; echo EXPORTS; grep -hoE 'VKAPI_CALL vk[A-Za-z0-9_]+\(' /usr/include/vulkan/vulkan*.h |cut -d' ' -f2 |tr -d '(' |sort -u; } > "$sdk/vulkan.def"
+x86_64-w64-mingw32-dlltool -d "$sdk/vulkan.def" -l "$sdk/libvulkan-1.a"
+configure winvk -DGGML_VULKAN=ON -DVulkan_INCLUDE_DIR="$sdk/usr/include" -DVulkan_LIBRARY="$sdk/libvulkan-1.a" -DVulkan_GLSLC_EXECUTABLE="$sdk/usr/bin/glslc" -DSPIRV-Headers_DIR="$sdk/usr/share/cmake/SPIRV-Headers"
+cmake --build winvk --target whisper-cli -j"${JOBS:-4}"
+x86_64-w64-mingw32-strip -o package/whisper-vulkan.exe winvk/bin/whisper-cli.exe
+x86_64-w64-mingw32-objdump -p package/whisper-vulkan.exe | awk '/DLL Name:/{ print tolower($3) }' > dependencies-vk.txt
+grep -qxF vulkan-1.dll dependencies-vk.txt
+if grep -Ev '^(advapi32|kernel32|msvcrt|vulkan-1)\.dll$' dependencies-vk.txt; then
+    echo 'Unexpected Vulkan DLL dependency' >&2
+    exit 1
+fi
+cp /usr/share/doc/libvulkan-dev/copyright package/licenses/Vulkan-Headers.txt
+cp vksdk/usr/share/doc/spirv-headers/copyright package/licenses/SPIRV-Headers.txt
+(cd package && sha256sum whisper-cli.exe whisper-vulkan.exe "$model" "$vad" > SHA256SUMS)
 mkdir -p "$dest"
 cp -r package/. "$dest/"
 (cd "$dest" && sha256sum --check SHA256SUMS)

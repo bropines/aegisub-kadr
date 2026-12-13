@@ -173,6 +173,8 @@ impl Client {
         let host = self.host;
         let mut call = |name: &str, args: Value| self.call(name, args, img);
         match op {
+            "cue_page" => return call("video_timeline", a),
+            "save_timing" => return crate::extra::save_timing(&a, &mut call),
             "media_read" => {
                 return call(a["name"].as_str().ok_or("Нет команды")?, a["args"].clone())
             }
@@ -214,6 +216,8 @@ impl Client {
                 call("audio_export", json!({"path":wav}))?;
                 let mut args = json!({"wav_path":wav,"model_path":a["model"],"output_path":a["path"],"language":a["language"]});
                 for key in [
+                    "backend",
+                    "gpu_device",
                     "vad",
                     "vad_model_path",
                     "vad_threshold",
@@ -225,9 +229,17 @@ impl Client {
                         args[key] = a[key].clone();
                     }
                 }
+                if args["backend"] == "cpu" {
+                    args.as_object_mut().unwrap().remove("gpu_device");
+                }
                 let res = call("whisper_transcribe", args);
                 let _ = std::fs::remove_file(wav);
-                return res.map(|v| v["output_path"].clone());
+                return res.map(|v| {
+                    let result=json!({"output_path":v["output_path"],"backend":v["backend"],"device":v["device"],"fallback_reason":v["fallback_reason"]});
+                    #[cfg(feature="smoke")]
+                    eprintln!("KADR_WHISPER_RESULT={result}");
+                    result
+                });
             }
             _ => {}
         }

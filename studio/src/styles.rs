@@ -82,19 +82,27 @@ fn heading(ui: &mut Ui, title: &str) {
     ui.add_space(3.);
     ui.label(RichText::new(title).size(13.).strong().color(ACCENT));
 }
-fn edit_fields(ui: &mut Ui, draft: &mut Value) {
+fn edit_fields(
+    ui: &mut Ui,
+    draft: &mut Value,
+    picker: &mut crate::fonts::FontPicker,
+    fonts: &[String],
+) {
     heading(ui, "Шрифт");
     ui.horizontal(|ui| {
         let mut font = draft["Fontname"].as_str().unwrap_or_default().to_owned();
         if ui
             .add(
                 TextEdit::singleline(&mut font)
-                    .desired_width(300.)
+                    .desired_width(209.)
                     .hint_text("Название шрифта"),
             )
             .changed()
         {
             draft["Fontname"] = json!(font)
+        }
+        if ui.button("Выбрать…").clicked() {
+            picker.start("", fonts, draft["Fontname"].as_str().unwrap_or_default());
         }
         slider(ui, draft, "Fontsize", "Размер", 0.1..=10000., false);
     });
@@ -119,10 +127,15 @@ fn edit_fields(ui: &mut Ui, draft: &mut Value) {
                 ui.horizontal(|ui| {
                     let mut color = rgba(draft[k].as_str().unwrap_or(""));
                     let value = ass(color);
-                    if ui
-                        .color_edit_button_srgba_unmultiplied(&mut color)
-                        .on_hover_text(&value)
-                        .changed()
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    ui.spacing_mut().interact_size.x = 29.;
+                    if crate::workspace::colour_button(
+                        ui,
+                        &mut color,
+                        crate::eyedropper::Target::Style(k),
+                    )
+                    .on_hover_text(&value)
+                    .changed()
                     {
                         draft[k] = json!(ass(color))
                     }
@@ -211,8 +224,14 @@ pub struct StyleEditor {
     target: String,
     original: Value,
     draft: Value,
+    picker: crate::fonts::FontPicker,
 }
 impl StyleEditor {
+    pub(crate) fn sample_colour(&mut self, key: &str, rgb: [u8; 3]) {
+        let mut color = rgba(self.draft[key].as_str().unwrap_or(""));
+        color[..3].copy_from_slice(&rgb);
+        self.draft[key] = json!(ass(color));
+    }
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -272,8 +291,14 @@ impl StyleEditor {
         }
         Ok(json!({"name":target,"base":base,"fields":fields}))
     }
-    pub fn show(&mut self, ctx: &Context, doc: &Value) -> Option<Value> {
-        if !self.open {
+    pub fn show(&mut self, ctx: &Context, doc: &Value, fonts: &[String]) -> Option<Value> {
+        if !self.open || crate::eyedropper::active(ctx) {
+            return None;
+        }
+        if self.picker.is_open() {
+            if let Some(name) = self.picker.show(ctx, fonts) {
+                self.draft["Fontname"] = json!(name)
+            }
             return None;
         }
         let mut result = None;
@@ -358,7 +383,7 @@ impl StyleEditor {
                                             )
                                             .on_hover_text(&self.target);
                                         }
-                                        edit_fields(ui, &mut self.draft)
+                                        edit_fields(ui, &mut self.draft, &mut self.picker, fonts)
                                     });
                             },
                         );
@@ -391,7 +416,15 @@ impl StyleEditor {
                         let b = Button::new(RichText::new(title).color(DEEP).strong())
                             .fill(ACCENT)
                             .min_size(vec2(110., 29.));
-                        if ui.add_enabled(changed && request.is_ok(), b).clicked() {
+                        let apply = ui.add_enabled(changed && request.is_ok(), b);
+                        #[cfg(feature = "smoke")]
+                        ui.ctx().data_mut(|d| {
+                            d.insert_temp(
+                                Id::new("style-apply"),
+                                (apply.rect.center(), apply.enabled()),
+                            )
+                        });
+                        if apply.clicked() {
                             result = request.ok();
                             close = true;
                         }
@@ -418,6 +451,14 @@ impl StyleEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampled_outline_retains_alpha() {
+        let mut editor = StyleEditor::default();
+        editor.draft = json!({"OutlineColour":"&H57123456","PrimaryColour":"&HFF112233"});
+        editor.sample_colour("OutlineColour", [0x88, 0x77, 0x66]);
+        assert_eq!(editor.draft["OutlineColour"], "&H57667788");
+        assert_eq!(editor.draft["PrimaryColour"], "&HFF112233");
+    }
     #[test]
     fn rgb_inverts_ass_opacity() {
         assert_eq!(rgba("&H80123456"), [0x56, 0x34, 0x12, 127]);

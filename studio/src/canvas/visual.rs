@@ -1,5 +1,8 @@
 //! ASS visual tools. Never retain a video texture or document between frames.
 use super::*;
+mod curves;
+pub(super) mod motion;
+mod projection;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Tool {
@@ -15,7 +18,7 @@ enum Tool {
 }
 use Tool::*;
 const TOOLS: [(Tool, &str, &str); 8] = [
-    (Box, "Положение и размер", "Тяните текст или маркеры рамки"),
+    (Box, "Положение и размер", "Тяните в любом месте кадра. Ctrl + клик — поставить сюда. Shift — по оси, Alt — без привязки."),
     (
         Motion,
         "Движение",
@@ -29,7 +32,7 @@ const TOOLS: [(Tool, &str, &str); 8] = [
     (
         Tilt,
         "Поворот X / Y",
-        "Тяните по вертикали и горизонтали. Shift — шаг 15°",
+        "Тяните ручку X или Y либо весь кадр для двух осей. Shift — шаг 15°, Ctrl — точно",
     ),
     (
         Origin,
@@ -44,14 +47,17 @@ const TOOLS: [(Tool, &str, &str); 8] = [
     (
         Mask,
         "Векторная маска",
-        "Обведите область или тяните узел. Shift — инверсия",
+        "Рисуйте кистью или кривыми Безье. Shift — инверсия. Тяните сегмент для изгиба. Щелчок — добавить узел, ПКМ — убрать.",
     ),
-    (Pen, "Рисунок ASS", "Обведите фигуру на новой пустой строке"),
+    (Pen, "Рисунок ASS", "Кисть и кривые Безье на пустой строке. Тяните узлы, сегменты и ручки. Alt — зеркальные ручки."),
 ];
 
 #[derive(Default)]
 pub(super) struct Tools {
     tool: Tool,
+    pub(super) preview: Option<std::boxed::Box<Value>>,
+    bezier: bool,
+    draft: Option<std::boxed::Box<curves::Draft>>,
     gesture: Option<std::boxed::Box<Gesture>>,
 }
 
@@ -182,6 +188,9 @@ impl Tools {
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(format!("{name}\n{hint}"));
             if hit.clicked() {
+                if self.tool != tool {
+                    self.draft = None;
+                }
                 self.tool = tool;
                 self.cancel();
                 ui.ctx().request_repaint();
@@ -234,6 +243,8 @@ struct Tags {
     inverse: bool,
     contour: Vec<Vec2>,
     rectangular: bool,
+    curve: curves::Curve,
+    clip_scale: u8,
 }
 
 impl Tags {
@@ -320,65 +331,13 @@ impl Tags {
                             vec2(n[0], n[3]),
                         ];
                     } else {
-                        tags.contour = parse_polygon(tuple(args)?)?;
+                        (tags.curve, tags.clip_scale) = curves::clip(tuple(args)?)?;
                     }
                 }
             }
         }
         (!rest.contains('}')).then_some(tags)
     }
-
-    fn center(&self, line: &Value, res: Vec2) -> Vec2 {
-        if let Some((_, pt)) = self.pivot {
-            return pt;
-        }
-        if let Some(span) = &self.position {
-            if let Some(args) = line["text"]
-                .as_str()
-                .and_then(|s| s.get(span.clone()))
-                .and_then(|s| s.strip_prefix(r"\pos"))
-                .and_then(numbers)
-            {
-                return vec2(args[0], args[1]);
-            }
-        }
-        if let Some([a, _]) = self.path {
-            return a;
-        }
-        let mut simple = line.clone();
-        let mut s = line["text"].as_str().unwrap_or_default().to_owned();
-        let mut ranges: Vec<_> = self.axes.iter().chain([&self.clip]).flatten().collect();
-        ranges.sort_by_key(|r| std::cmp::Reverse(r.start));
-        for r in ranges {
-            s.replace_range(r.clone(), "");
-        }
-        simple["text"] = json!(s);
-        if simple["style_data"].is_object() {
-            simple["style_data"]["Angle"] = json!(0);
-        }
-        Label::parse(&simple, res).map_or(res * 0.5, |l| l.position)
-    }
-}
-
-fn parse_polygon(path: &str) -> Option<Vec<Vec2>> {
-    let mut parts = path.split_whitespace();
-    if parts.next()? != "m" {
-        return None;
-    }
-    let mut pts = vec![];
-    while let Some(x) = parts.next() {
-        if pts.len() == 512 {
-            return None;
-        }
-        pts.push(vec2(
-            bounded(x, -1e6, 1e6)?,
-            bounded(parts.next()?, -1e6, 1e6)?,
-        ));
-        if pts.len() == 1 && parts.next()? != "l" {
-            return None;
-        }
-    }
-    (pts.len() >= 3).then_some(pts)
 }
 
 fn patch(raw: &str, changes: Vec<(Option<Range<usize>>, String)>) -> Option<String> {
@@ -407,23 +366,6 @@ fn patch(raw: &str, changes: Vec<(Option<Range<usize>>, String)>) -> Option<Stri
     (out != raw && out.len() <= 16384).then_some(out)
 }
 
-fn poly(points: &[Vec2]) -> Option<String> {
-    let mut points: Vec<_> = points.iter().map(|pt| pt.round()).collect();
-    points.dedup();
-    if points.len() < 3
-        || !points
-            .windows(3)
-            .any(|p| ((p[1] - p[0]).rot90().dot(p[2] - p[0])).abs() > 0.5)
-    {
-        return None;
-    }
-    let mut s = format!("m {} {} l", points[0].x, points[0].y);
-    for pt in &points[1..] {
-        s.push_str(&format!(" {} {}", pt.x, pt.y));
-    }
-    Some(s)
-}
-
 fn closest(vertices: &[Vec2], at: Pos2, screen: impl Fn(Vec2) -> Pos2) -> Option<usize> {
     vertices
         .iter()
@@ -450,17 +392,6 @@ fn node(p: &Painter, pt: Pos2) {
 fn dec(v: f32) -> f32 {
     (v * 100.).round() / 100.
 }
-fn sketch(points: &[Vec2]) -> Option<String> {
-    let min = points.iter().fold(Vec2::INFINITY, |a, b| a.min(*b)).round();
-    let local = points.iter().map(|pt| *pt - min).collect::<Vec<_>>();
-    Some(format!(
-        r"{{KadrSketch}}{{\an7\pos({},{})\fscx100\fscy100\frz0\bord0\shad0\p1}}{}{{\p0}}",
-        min.x,
-        min.y,
-        poly(&local)?
-    ))
-}
-
 impl Tools {
     pub(super) fn overlay(
         &mut self,
@@ -470,10 +401,15 @@ impl Tools {
         line: &Value,
         res: [f32; 2],
         bars: [Rect; 2],
+        source_height: f32,
     ) -> Option<Value> {
         let prev = self.gesture.take();
         let res = Vec2::from(res);
-        let visible = frame.intersect(area.rect).intersect(ui.clip_rect());
+        let visible = if self.tool == Motion {
+            area.rect.intersect(ui.clip_rect())
+        } else {
+            frame.intersect(area.rect).intersect(ui.clip_rect())
+        };
         if !res.is_finite()
             || res.min_elem() < 1.
             || res.max_elem() > 65535.
@@ -485,14 +421,18 @@ impl Tools {
         let raw = line["text"].as_str()?;
         let id = line["id"].as_u64()?;
         let info = |msg: &str| badge(&p, visible, bars[1], msg);
-        if self.tool == Pen && !raw.is_empty() {
-            info("Для рисунка выберите пустую строку");
-            return None;
-        }
-        let Some(mut tags) = Tags::parse(raw)
-            .filter(|_| line["effect"].as_str().is_none_or(|s| s.trim().is_empty()))
-        else {
-            info("Сложная разметка  ·  Правка в ASS");
+        let Some(mut tags) = Tags::parse(raw).or_else(|| {
+            if matches!(self.tool, Box | Motion | Origin) {
+                Tags::placement(raw)
+            } else {
+                None
+            }
+        }) else {
+            info(if self.basic() {
+                "Проверьте теги положения и скобки в ASS"
+            } else {
+                "Сложные теги   ·   Выберите «Положение»"
+            });
             return None;
         };
         if tags.axes[2].is_none() {
@@ -514,8 +454,29 @@ impl Tools {
         )
             .hash(&mut hash);
         let key = hash.finish();
-        let resp = ui.interact(visible, area.id.with(("visual", id)), Sense::drag());
-        let allowed = |a: &Pos2| visible.contains(*a) && !bars.iter().any(|r| r.contains(*a));
+        if self.path_tool() {
+            return self
+                .vectors(
+                    ui, area, bars, &p, visible, frame, ratio, key, line, tags, prev,
+                )
+                .map(|text| json!({"id":id,"text":text,"raw":true}));
+        }
+        let target = if self.basic() {
+            area.rect.intersect(ui.clip_rect())
+        } else {
+            visible
+        };
+        let click_place = self.basic() && ui.input(|i| i.modifiers.command);
+        let resp = ui.interact(
+            target,
+            area.id.with(("visual", id)),
+            if click_place {
+                Sense::click_and_drag()
+            } else {
+                Sense::drag()
+            },
+        );
+        let allowed = |a: &Pos2| target.contains(*a) && !bars.iter().any(|r| r.contains(*a));
         let (press, pointer, down, release, shift, cancel) = ui.input(|i| {
             (
                 i.pointer.press_origin(),
@@ -526,6 +487,12 @@ impl Tools {
                 !i.focused || i.key_pressed(egui::Key::Escape),
             )
         });
+        if !cancel && click_place && resp.clicked_by(PointerButton::Primary) {
+            if let Some(pt) = pointer.filter(allowed) {
+                let text = tags.place_at(line, res, script(pt))?;
+                return Some(json!({"id":id,"text":text,"raw":true}));
+            }
+        }
         let mut drag = prev.filter(|g| g.key == key);
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(start) = press.filter(allowed) {
@@ -541,215 +508,79 @@ impl Tools {
         }
         let hover = resp.hover_pos().filter(allowed);
         if hover.is_some() || drag.is_some() {
-            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            ui.ctx().set_cursor_icon(if self.basic() {
+                CursorIcon::Move
+            } else if drag.is_some() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::Grab
+            });
         }
         let start = drag.as_ref().map(|d| d.start);
-        let current = pointer.map(|pt| visible.clamp(pt));
+        let current = pointer.map(|pt| {
+            if self.tool == Clip {
+                visible.clamp(pt)
+            } else {
+                pt
+            }
+        });
         let moving = start.zip(current).filter(|(a, b)| {
             a.distance(*b) > 2. || drag.as_ref().is_some_and(|g| g.points.len() > 2)
         });
         let commit = moving.is_some() && release && resp.drag_stopped_by(PointerButton::Primary);
-        if moving.is_none() && hover.is_some() {
-            info(TOOLS[self.tool as usize].2);
+        if moving.is_none() && hover.is_some() && !(self.tool == Motion && tags.path.is_some()) {
+            info(match self.tool {
+                Box => "Тяните кадр   ·   Ctrl + клик — поставить сюда",
+                Tilt => "X и Y — тяните ручки   ·   Shift — шаг 15°",
+                Motion => "Тяните от А к Б, в том числе за кадр",
+                _ => TOOLS[self.tool as usize].2,
+            });
         }
         let mut changed = None;
         match self.tool {
             Motion => {
-                let mut path = tags.path.map(|pair| pair.map(screen));
-                if let Some((a, b)) = moving {
-                    path = Some(match path {
-                        Some([x, y]) if x.distance(a) < 10. => [b, y],
-                        Some([x, y]) if y.distance(a) < 10. => [x, b],
-                        _ => [a, b],
-                    });
-                }
-                if let Some([a, b]) = path {
-                    stroke_path(&p, vec![a, b]);
-                    p.arrow(a, b - a, (1.6, ACCENT));
-                    node(&p, a);
-                    node(&p, b);
-                    let (a, b) = (script(a), script(b));
-                    if moving.is_some() {
-                        info(&format!(
-                            "От {:.0}, {:.0}   до {:.0}, {:.0}",
-                            a.x, a.y, b.x, b.y
-                        ));
-                    }
-                    if commit && (a - b).length() > 0.01 {
-                        changed = patch(
-                            raw,
-                            vec![(
-                                tags.position,
-                                format!(
-                                    r"\move({},{},{},{}{})",
-                                    dec(a.x),
-                                    dec(a.y),
-                                    dec(b.x),
-                                    dec(b.y),
-                                    tags.timing
-                                ),
-                            )],
-                        );
-                    }
+                if let Some(tag) = motion::edit(&p, &tags, frame, ratio, bars, moving, hover, info)
+                {
+                    changed = patch(raw, vec![(tags.position, tag)]);
                 }
             }
-            Rotate | Tilt | Origin => {
-                let mut c = screen(tags.center(line, res));
-                let mut angles = tags.angles;
-                if let Some((a, b)) = moving {
-                    let snap = |v: f32| {
-                        if shift {
-                            (v / 15.).round() * 15.
-                        } else {
-                            dec(v)
-                        }
-                    };
-                    let mut changes = vec![];
-                    if self.tool == Origin {
-                        c = b;
-                        let v = script(b);
-                        info(&format!("Центр   {:.1}, {:.1}", v.x, v.y));
-                        changes.push((
-                            tags.pivot.map(|p| p.0),
-                            format!(r"\org({},{})", dec(v.x), dec(v.y)),
-                        ));
-                    } else if self.tool == Rotate {
-                        let delta = if a.distance(c) < 5. {
-                            b.x - a.x
-                        } else {
-                            let u = (a - c) / ratio;
-                            let v = (b - c) / ratio;
-                            (u.angle() - v.angle()).to_degrees()
-                        };
-                        angles[2] = snap(angles[2] + (delta + 180.).rem_euclid(360.) - 180.);
-                        changes.push((tags.axes[2].clone(), format!(r"\frz{}", angles[2])));
-                        info(&format!("Z   {}°", angles[2]));
-                        stroke_path(&p, vec![c, b]);
-                    } else {
-                        angles[0] = snap(angles[0] + a.y - b.y);
-                        angles[1] = snap(angles[1] + b.x - a.x);
-                        changes.push((tags.axes[0].clone(), format!(r"\frx{}", angles[0])));
-                        changes.push((tags.axes[1].clone(), format!(r"\fry{}", angles[1])));
-                        info(&format!("X   {}°      Y   {}°", angles[0], angles[1]));
-                    }
-                    if commit {
-                        changed = patch(raw, changes);
-                    }
+            Box | Rotate | Tilt | Origin => {
+                changed = projection::Transform {
+                    tool: self.tool,
+                    tags: &tags,
+                    line,
+                    frame,
+                    res,
+                    bars,
+                    source_height,
                 }
-                let [x, y, z] = angles.map(f32::to_radians);
-                let u = Vec2::angled(-z);
-                let v = vec2(-u.y, u.x);
-                let project = |a: f32, b: f32| {
-                    c + u * (a * y.cos() + b * x.sin() * y.sin()) + v * b * x.cos()
-                };
-                if self.tool == Rotate {
-                    p.circle_stroke(c, 58., (1., ACCENT));
-                }
-                stroke_path(
-                    &p,
-                    vec![
-                        project(-48., -24.),
-                        project(48., -24.),
-                        project(48., 24.),
-                        project(-48., 24.),
-                        project(-48., -24.),
-                    ],
-                );
-                p.arrow(c, project(47., 0.) - c, (2., ACCENT));
-                p.arrow(c, project(0., -23.) - c, (2., Color32::WHITE));
-                p.circle_stroke(c, 9., (1.4, ACCENT));
-                node(&p, c);
+                .edit(&p, hover, moving, ui.input(|i| i.modifiers), info);
             }
-            Clip | Mask | Pen => {
+            Clip => {
                 let inverse = tags.inverse ^ shift;
                 let prefix = if inverse { "iclip" } else { "clip" };
                 if let Some((a, b)) = moving {
-                    if self.tool == Clip {
-                        let opposite = if tags.rectangular {
-                            closest(&tags.contour, a, screen)
-                                .map(|i| screen(tags.contour[(i + 2) % 4]))
-                        } else {
-                            None
-                        };
-                        let rect = Rect::from_two_pos(opposite.unwrap_or(a), b);
-                        let lo = script(rect.min).round();
-                        let hi = script(rect.max).round();
-                        p.rect_filled(rect, 0, ACCENT.linear_multiply(0.12));
-                        draw_box(&p, rect, None);
-                        info(&format!("{prefix}    {} × {}", hi.x - lo.x, hi.y - lo.y));
-                        if commit && (hi - lo).min_elem() >= 1. {
-                            changed = patch(
-                                raw,
-                                vec![(
-                                    tags.clip,
-                                    format!(r"\{prefix}({},{},{},{})", lo.x, lo.y, hi.x, hi.y),
-                                )],
-                            );
-                        }
+                    let opposite = if tags.rectangular {
+                        closest(&tags.contour, a, screen).map(|i| screen(tags.contour[(i + 2) % 4]))
                     } else {
-                        // Grabbing an existing polygon vertex changes only that vertex.
-                        // A stroke starting elsewhere replaces the whole contour.
-                        let vertex = if self.tool == Mask && !tags.rectangular {
-                            closest(&tags.contour, a, screen)
-                        } else {
-                            None
-                        };
-                        if let Some(i) = vertex {
-                            tags.contour[i] = script(b);
-                            let mut pts: Vec<_> =
-                                tags.contour.iter().copied().map(screen).collect();
-                            pts.push(pts[0]);
-                            stroke_path(&p, pts);
-                            node(&p, b);
-                            info(&format!(
-                                "Узел {}    {:.0}, {:.0}",
-                                i + 1,
-                                script(b).x,
-                                script(b).y
-                            ));
-                            if commit {
-                                changed = patch(
-                                    raw,
-                                    vec![(
-                                        tags.clip,
-                                        format!(r"\{prefix}({})", poly(&tags.contour)?),
-                                    )],
-                                );
-                            }
-                        } else {
-                            let pts = &mut drag.as_mut()?.points;
-                            if pts.last()?.distance(b) >= 3. || release {
-                                if pts.len() >= 512 {
-                                    *pts = pts.iter().step_by(2).copied().collect();
-                                }
-                                pts.push(b);
-                            }
-                            stroke_path(&p, pts.clone());
-                            p.line_segment([a, b], (1., Color32::from_white_alpha(150)));
-                            node(&p, a);
-                            let kind = if self.tool == Pen {
-                                "Рисунок"
-                            } else {
-                                prefix
-                            };
-                            info(&format!("{kind}    {} точек", pts.len()));
-                            if commit {
-                                let coords = pts.iter().copied().map(script).collect::<Vec<_>>();
-                                changed = if self.tool == Pen {
-                                    sketch(&coords)
-                                } else {
-                                    patch(
-                                        raw,
-                                        vec![(
-                                            tags.clip,
-                                            format!(r"\{prefix}({})", poly(&coords)?),
-                                        )],
-                                    )
-                                };
-                            }
-                        }
+                        None
+                    };
+                    let rect = Rect::from_two_pos(opposite.unwrap_or(a), b);
+                    let lo = script(rect.min).round();
+                    let hi = script(rect.max).round();
+                    p.rect_filled(rect, 0, ACCENT.linear_multiply(0.12));
+                    draw_box(&p, rect, None);
+                    info(&format!("{prefix}    {} × {}", hi.x - lo.x, hi.y - lo.y));
+                    if commit && (hi - lo).min_elem() >= 1. {
+                        changed = patch(
+                            raw,
+                            vec![(
+                                tags.clip,
+                                format!(r"\{prefix}({},{},{},{})", lo.x, lo.y, hi.x, hi.y),
+                            )],
+                        );
                     }
-                } else if self.tool != Pen && !tags.contour.is_empty() {
+                } else if !tags.contour.is_empty() {
                     if tags.rectangular == (self.tool == Clip) {
                         for &v in &tags.contour {
                             let pt = screen(v);
@@ -763,14 +594,19 @@ impl Tools {
                     let mut pts: Vec<_> = tags.contour.into_iter().map(screen).collect();
                     pts.push(pts[0]);
                     stroke_path(&p, pts);
+                } else {
+                    tags.curve.paint(&p, screen, false, None);
                 }
             }
-            Box => {}
+            Mask | Pen => {}
         }
+        let result = changed.map(|text| json!({"id":id,"text":text,"raw":true}));
         if down {
             self.gesture = drag;
+            self.preview = result.map(std::boxed::Box::new);
+            return None;
         }
-        changed.map(|text| json!({"id":id,"text":text,"raw":true}))
+        result.filter(|_| commit)
     }
 }
 
@@ -920,7 +756,7 @@ mod tests {
             r"{\t(\frz10)}Y",
             r"{\move(0,0,10,10)\pos(1,2)}X",
             r"{\fr20\frz30}X",
-            r"{\clip(m 0 0 b 1 1 2 2 3 3)}X",
+            r"{\clip(m 0 0 b 1 1 2 2 3)}X",
         ] {
             assert!(Tags::parse(raw).is_none());
         }

@@ -18,7 +18,12 @@ pub fn pick(kind: &str) -> Option<String> {
         },
     };
     let (caption,filter,ext) = match kind {
-        "keyframe/open" | "timecode/open" => ("Открыть файл тайминга","Тайминг\\0*.txt;*.log;*.timecodes;*.keyframes\\0Все файлы\\0*.*",None),
+        "keyframe/open" => ("Открыть ключевые кадры","Ключевые кадры\0*.txt;*.log;*.keyframes;*.qpfile\0Все файлы\0*.*",None),
+        "timecode/open" => ("Открыть таймкоды","Таймкоды VFR\0*.txt;*.timecodes;*.tc\0Все файлы\0*.*",None),
+        "keyframe/save" => ("Сохранить ключевые кадры","Ключевые кадры Aegisub v1\0*.txt",Some("txt")),
+        "timecode/save" => ("Сохранить таймкоды","Таймкоды VFR v2\0*.txt",Some("txt")),
+        "subtitle/open/charset" => ("Выбрать субтитры и кодировку","Субтитры\0*.ass;*.ssa;*.srt;*.ttxt\0Advanced SubStation Alpha\0*.ass\0SubRip\0*.srt",None),
+        "subtitle/open/autosave" => ("Выбрать резервную копию","Субтитры Aegisub\0*.ass;*.ssa;*.srt",None),
         "attachment" => ("Добавить вложение","Шрифты и изображения\0*.ttf;*.ttc;*.otf;*.pfb;*.png;*.jpg;*.jpeg;*.bmp;*.gif",None),
         "extract" => ("Сохранить вложение с расширением","Все файлы\0*.*",None),
         "save_ssa" => ("Экспортировать SSA","SubStation Alpha\0*.ssa",Some("ssa")),

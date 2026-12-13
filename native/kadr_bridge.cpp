@@ -321,12 +321,15 @@ struct Bridge final : wxTimer {
     }
     check(count && count == q.at("origin").size(), "Invalid event count");
   }
-  void load(const Json &q) {
+  void ensureRenderer() {
     if (!renderer) {
       progress = std::make_unique<DialogProgress>(c->parent);
       renderer = SubtitlesProviderFactory::GetProvider(progress.get());
       check(bool(renderer), "Missing subtitle renderer");
     }
+  }
+  void load(const Json &q) {
+    ensureRenderer();
     AssFile draft;
     parse(q, draft);
     renderer->LoadSubtitles(&draft);
@@ -610,7 +613,7 @@ struct Bridge final : wxTimer {
             check(ext == ".ass" || ext == ".ssa" || ext == ".srt" ||
                       ext == ".ttxt",
                   "Expected ASS, SSA, SRT or TTXT");
-            project.LoadSubtitles(file, "UTF-8", false);
+            project.LoadSubtitles(file, a.value("charset", std::string("UTF-8")), false);
             check(script() == file.string() && ids != keys(),
                   "Subtitle load failed or cancelled");
           } else if (op == "video_open") {
@@ -808,6 +811,7 @@ struct Bridge final : wxTimer {
       Json meta = {{"playing", vc.IsPlaying()},
                    {"time_ms", t},
                    {"frame", n},
+                   {"next_ms", vc.TimeAtFrame(n + 1)},
                    {"duration_ms", vc.TimeAtFrame(count)},
                    {"frames", count}};
       bool shared = false;
@@ -815,8 +819,30 @@ struct Bridge final : wxTimer {
       if (host.owner && a.value("image", false) &&
           q.value("studio", uint64_t(0)) ==
               reinterpret_cast<uintptr_t>(host.owner)) {
-        auto f = provider->GetFrame(n, t, static_cast<bool>(agentPreview));
-        if (f && agentPreview) {
+        bool visual = a.contains("visual") && !agentPreview;
+        auto f = provider->GetFrame(n, t, visual || static_cast<bool>(agentPreview));
+        if (f && visual) {
+          auto const &edit = a.at("visual");
+          auto id = edit.at("id").get<size_t>();
+          AssFile draft;
+          draft.Info = c->ass->Info;
+          for (auto &st : c->ass->Styles)
+            draft.Styles.push_back(*new AssStyle(st));
+          size_t i = 0;
+          for (auto &line : c->ass->Events) {
+            ++i;
+            if (i != id && (line.Start > t || line.End <= t)) continue;
+            auto d = std::make_unique<AssDialogue>(line);
+            if (i == id) d->Text = edit.at("text").get<std::string>();
+            draft.Events.push_back(*d.release());
+          }
+          ensureRenderer();
+          renderer->LoadSubtitles(&draft);
+          VideoFrame copy = *f;
+          renderer->DrawSubtitles(copy, t / 1000.);
+          shared = host.send(copy, meta);
+          meta["visual"] = true;
+        } else if (f && agentPreview) {
           VideoFrame copy = *f;
           agentPreview->DrawSubtitles(copy, t / 1000.);
           shared = host.send(copy, meta);

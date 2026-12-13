@@ -3,7 +3,7 @@
 # WinForms stands in for Studio. Only the test processes use this portable profile.
 [CmdletBinding()]
 param(
-    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.7.0-windows-x64",
+    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.8.0-windows-x64",
     [string]$EditorExe="$Bundle\Aegisub\aegisub.exe",
     [string]$Media="$PSScriptRoot\..\work\kadr-project\studio.mkv",
     [string]$ServerExe="$Bundle\aegisub-kadr.exe",
@@ -169,6 +169,21 @@ try {
     else { $null=$start.Environment.Remove('KADR_STUDIO_HWND') }
     $server=[Diagnostics.Process]::Start($start)
     $null=Invoke-HostCall project_open @{path=$fixture}
+    foreach($ext in 'ass','ssa','srt','ttxt','txt') {
+        $export = Invoke-HostCall subtitle_export @{format=$ext}
+        if (!$export.text -or $export.text -notmatch 'Hello') { throw "Missing $ext export text" }
+        if ($ext -ne 'txt') {
+            $import = Invoke-HostCall subtitle_import @{format=$ext;text=$export.text}
+            if (!$import.imported) { throw "Empty $ext import" }
+            $null=Invoke-HostCall project_discard
+            $null=Invoke-HostCall project_pull
+            $sample=Join-Path $root "converted.$ext"
+            [IO.File]::WriteAllText($sample,$export.text,[Text.UTF8Encoding]::new($false))
+            $null=Invoke-HostCall project_open @{path=$sample}
+            $null=Invoke-HostCall project_open @{path=$fixture}
+        }
+        Write-Host "Format passed $ext"
+    }
     $snapshot=(Invoke-HostCall video_open @{path=$movie}).snapshot
     if ($snapshot.studio_hwnd -ne $hwnd.ToInt64()) {throw 'Incorrect host identity'}
     if ($SharedPixels -and $snapshot.actions.Count -lt 100){throw 'Missing commands'}
