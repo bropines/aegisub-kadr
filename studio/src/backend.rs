@@ -74,10 +74,11 @@ fn running(_: &std::path::Path) -> bool {
     true
 }
 
-fn launch() -> Result<(), String> {
+fn launch(host: usize) -> Result<(), String> {
     let exe = home().join("Aegisub").join("aegisub.exe");
     if !running(&exe) && std::env::var_os("KADR_ATTACH").is_none() {
         let mut editor = Command::new(&exe)
+            .env("KADR_STUDIO_HWND", host.to_string())
             .env("KADR_BRIDGE", bridge())
             .current_dir(exe.parent().unwrap())
             .spawn()
@@ -90,6 +91,7 @@ fn launch() -> Result<(), String> {
 }
 
 struct Client {
+    host: usize,
     child: Child,
     out: BufReader<ChildStdout>,
 }
@@ -100,9 +102,10 @@ impl Drop for Client {
     }
 }
 impl Client {
-    fn connect() -> Result<Self, String> {
+    fn connect(host: usize) -> Result<Self, String> {
         std::fs::create_dir_all(bridge()).map_err(|e| e.to_string())?;
         let mut cmd = Command::new(home().join("aegisub-kadr.exe"));
+        cmd.env("KADR_STUDIO_HWND", host.to_string());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -116,7 +119,7 @@ impl Client {
             .spawn()
             .map_err(|e| e.to_string())?;
         let out = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child, out })
+        Ok(Self { child, out, host })
     }
     fn call(
         &mut self,
@@ -150,7 +153,16 @@ impl Client {
                 image.as_raw(),
             ));
         }
-        serde_json::from_str(text).map_err(|e| e.to_string())
+        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        if let Some(name) = value["mapping"].as_str() {
+            *img = Some(crate::host::read(
+                name,
+                value["width"].as_u64().unwrap_or(0) as usize,
+                value["height"].as_u64().unwrap_or(0) as usize,
+            )?);
+        }
+        Ok(value)
     }
     fn execute(
         &mut self,
@@ -158,6 +170,7 @@ impl Client {
         a: Value,
         img: &mut Option<egui::ColorImage>,
     ) -> Result<Value, String> {
+        let host = self.host;
         let mut call = |name: &str, args: Value| self.call(name, args, img);
         match op {
             "player" => return call("video_player", a),
@@ -207,7 +220,7 @@ impl Client {
                 call("project_pull", json!({}))?
             }
             "connect" => {
-                launch()?;
+                launch(host)?;
                 call("project_pull", json!({}))?
             }
             _ => call(op, a)?,
@@ -232,7 +245,7 @@ impl Client {
         Ok(doc)
     }
 }
-pub fn start(ctx: egui::Context) -> (SyncSender<Job>, Receiver<Update>) {
+pub fn start(ctx: egui::Context, host: usize) -> (SyncSender<Job>, Receiver<Update>) {
     let (tx, rx) = mpsc::sync_channel::<Job>(3);
     let (send, recv) = mpsc::sync_channel(2);
     std::thread::spawn(move || {
@@ -241,7 +254,7 @@ pub fn start(ctx: egui::Context) -> (SyncSender<Job>, Receiver<Update>) {
             let mut image = None;
             let result = (|| {
                 if client.is_none() {
-                    client = Some(Client::connect()?);
+                    client = Some(Client::connect(host)?);
                 }
                 client.as_mut().unwrap().execute(&op, a, &mut image)
             })();

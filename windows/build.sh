@@ -3,7 +3,7 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scripts="$repo/windows"
-dest="$repo/outputs/aegisub-kadr-next-windows-x64"
+dest="$repo/outputs/aegisub-kadr-0.5.0-windows-x64"
 work=$(mktemp -d "$HOME/ak-win.XXXXXXXX")
 echo "Building under $work"
 cd "$work"

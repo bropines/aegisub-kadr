@@ -19,6 +19,11 @@ impl Studio {
             1 => self.send("video_open", json!({"path":args[2]})),
             2 => self.select(0),
             3 => {
+                assert!(self.host.editor());
+                let expected = ["KADR_TEST_WIDTH", "KADR_TEST_HEIGHT"]
+                    .map(|k| std::env::var(k).unwrap().parse::<usize>().unwrap());
+                assert_eq!(self.texture.as_ref().unwrap().size(), expected);
+                assert!(self.doc["snapshot"]["menus"].as_array().unwrap().len() > 5);
                 assert!(self.texture.is_some() && self.peaks.len() > 0);
                 ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default()));
             }
@@ -67,7 +72,26 @@ impl Studio {
                     self.send("transcribe",json!({"model":self.model,"language":"en","path":format!("{}.srt",args[3])}));
                 }
             }
-            _ => ctx.send_viewport_cmd(ViewportCommand::Close),
+            9 => self.switch(true),
+            #[cfg(windows)]
+            10 => {
+                if !self.host.visible() {
+                    return;
+                }
+                self.switch(false);
+            }
+            #[cfg(windows)]
+            11 => {
+                if self.host.visible() {
+                    return;
+                }
+                assert_eq!(self.text, "Тест Studio");
+            }
+            _ => {
+                if !self.quitting {
+                    self.quit(ctx);
+                }
+            }
         }
         STAGE.fetch_add(1, Relaxed);
     }

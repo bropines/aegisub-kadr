@@ -1129,11 +1129,12 @@ dependencies = [
 
 [[package]]
 name = "kadr-studio"
-version = "0.1.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "eframe",
  "image",
+ "raw-window-handle",
  "serde_json",
  "windows-sys 0.61.2",
 ]

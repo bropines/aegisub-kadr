@@ -34,7 +34,7 @@ pub fn tools() -> Vec<Value> {
         json!({"name":"subtitle_import","description":"Replace the draft with UTF-8 subtitle text. Undoable. No attachments or extra data.","inputSchema":{"type":"object","properties":{"format":{"type":"string","enum":["ass","ssa","srt","ttxt"]},"text":{"type":"string"}},"required":["format","text"],"additionalProperties":false}}),
         json!({"name":"video_seek","description":"Move the Aegisub playhead to time_ms.","inputSchema":{"type":"object","properties":{"time_ms":time},"required":["time_ms"],"additionalProperties":false}}),
         json!({"name":"video_frames","description":"Fetch raw frames or render the current unpublished draft on Aegisub frames. Default: playhead.","inputSchema":{"type":"object","properties":{"times_ms":{"type":"array","items":time,"minItems":1,"maxItems":6},"mode":{"enum":["raw","ass","both"],"type":"string"}},"additionalProperties":false}}),
-        json!({"name":"project_preview","description":"Show draft in a separate Aegisub preview window. Follows the playhead and draft edits until disabled.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"}},"additionalProperties":false}}),
+        json!({"name":"project_preview","description":"Show draft in the Studio monitor, or in a preview window in standalone Aegisub. Follows the playhead and draft edits until disabled.","inputSchema":{"type":"object","properties":{"enabled":{"type":"boolean"}},"additionalProperties":false}}),
     ]
 }
 impl Project {
@@ -65,6 +65,14 @@ impl Project {
                 15000
             };
         let mut msg = json!({"id":id,"op":op,"args":args,"deadline":deadline,"revision":self.context["revision"]});
+        {
+            if let Some(id) = std::env::var("KADR_STUDIO_HWND")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+            {
+                msg["studio"] = json!(id);
+            }
+        }
         if op == "subtitle_export"
             || op == "project_publish"
             || op == "project_preview"

@@ -12,3 +12,9 @@ if ! grep -q kadr_bridge.cpp src/meson.build; then
   sed -i '/StartupLog("Leaving FrameMain constructor");/i\    kadr_bridge = StartKadr(context.get());' src/frame_main.cpp
   sed -i '/^FrameMain::~FrameMain () {/a\    kadr_bridge.reset();' src/frame_main.cpp
 fi
+cp "$here/studio_host.h" src/
+if ! grep -q 'bool KadrHosted();' src/frame_main.cpp; then
+  sed -i '/^std::shared_ptr<void> StartKadr/i bool KadrHosted();
+    s/if (OPT_GET("App\/Maximized")->GetBool())/if (!KadrHosted() \&\& OPT_GET("App\/Maximized")->GetBool())/
+    s/^\([[:space:]]*\)Show();$/\1if (!KadrHosted()) Show();/' src/frame_main.cpp
+fi

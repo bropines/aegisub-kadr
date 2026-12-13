@@ -35,72 +35,23 @@
 #include <wx/utils.h>
 #include <wx/weakref.h>
 
-namespace {
+#include <cstdlib>
+#include <cstring>
 using Json = nlohmann::json;
+#include "studio_host.h"
+bool KadrHosted() {
+#ifdef _WIN32
+  return studioOwner() != nullptr;
+#else
+  return false;
+#endif
+}
+namespace {
 namespace fs = std::filesystem;
 using namespace std::chrono;
 void check(bool ok, const char *why) {
   if (!ok)
     throw std::runtime_error(why);
-}
-
-// The provider supplies composited BGRX rows. Match GetImage's orientation and
-// channel order. Scale in one pass into a small RGB buffer rather than building
-// an intermediate full-resolution wxImage. Do not interpret X as alpha.
-struct Tap {
-  int left, right, weight;
-};
-static Tap tap(int index, int src, int dst) {
-  // 8-bit fixed-point bilinear weights, using pixel centres.
-  const int64_t centre = ((2LL * index + 1) * src * 128) / dst - 128;
-  const auto pos = std::clamp<int64_t>(centre, 0, (src - 1LL) * 256);
-  const int first = static_cast<int>(pos >> 8);
-  return {first, std::min(first + 1, src - 1), static_cast<int>(pos & 255)};
-}
-#if defined(__GNUC__) && !defined(__clang__)
-// Windows builds can use -O0 for the editor. This loop handles every pixel.
-__attribute__((optimize("O3")))
-#endif
-static void
-scalePixels(const unsigned char *src, unsigned char *dst, const Tap *horizontal,
-            const Tap *vertical, int width, int height, int pitch) {
-  for (int y = 0; y < height; ++y) {
-    const auto v = vertical[y];
-    const auto *a = src + static_cast<int64_t>(v.left) * pitch;
-    const auto *b = src + static_cast<int64_t>(v.right) * pitch;
-    for (int x = 0; x < width; ++x) {
-      const auto h = horizontal[x];
-      for (int channel = 2; channel >= 0; --channel) {
-        const int l = h.left * 4 + channel, r = h.right * 4 + channel;
-        const int top = (256 - h.weight) * a[l] + h.weight * a[r];
-        const int bottom = (256 - h.weight) * b[l] + h.weight * b[r];
-        *dst++ = static_cast<unsigned char>(
-            ((256 - v.weight) * top + v.weight * bottom + 32768) >> 16);
-      }
-    }
-  }
-}
-
-static wxImage scaledImage(const VideoFrame &f) {
-  check(f.width > 0 && f.height > 0 && f.pitch >= 4LL * f.width &&
-            f.data.size() >= static_cast<uint64_t>(f.pitch) * f.height,
-        "Invalid frame dimensions");
-  double scale = std::min({1., 960. / f.width, 540. / f.height});
-  int w = std::max(1, int(scale * f.width)),
-      h = std::max(1, int(scale * f.height));
-  wxImage image(w, h, false);
-  check(image.IsOk(), "Cannot allocate preview image");
-  Tap horizontal[960], vertical[540];
-  for (int x = 0; x < w; ++x)
-    horizontal[x] = tap(x, f.width, w);
-  for (int y = 0; y < h; ++y)
-    vertical[y] = tap(y, f.height, h);
-  const unsigned char *src = f.data.data();
-  if (f.flipped)
-    src += static_cast<size_t>(f.height - 1) * f.pitch;
-  scalePixels(src, image.GetData(), horizontal, vertical, w, h,
-              f.flipped ? -f.pitch : f.pitch);
-  return image;
 }
 
 static std::string base64Bytes(const void *src, size_t length) {
@@ -122,6 +73,9 @@ static void appendImage(Json &items, wxImage img, int quality = 0) {
 }
 
 struct Bridge final : wxTimer {
+#ifdef _WIN32
+  StudioHost host;
+#endif
   Json convert(const Json &q, bool importing) {
     auto &args = q.at("args");
     std::string ext = args.at("format");
@@ -185,6 +139,7 @@ struct Bridge final : wxTimer {
   std::vector<int> ids;
   std::unique_ptr<DialogProgress> progress;
   std::unique_ptr<SubtitlesProvider> renderer;
+  std::unique_ptr<SubtitlesProvider> agentPreview;
   wxWeakRef<wxFrame> window;
   wxStaticBitmap *view = nullptr;
   int last = -1;
@@ -197,6 +152,9 @@ struct Bridge final : wxTimer {
                             [this] { playerNeedsCheck = true; })) {
     if (!wxImage::FindHandler(wxBITMAP_TYPE_JPEG))
       wxImage::AddHandler(new wxJPEGHandler);
+#ifdef _WIN32
+    host.init(c->parent);
+#endif
     Start(50);
   }
   ~Bridge() {
@@ -204,6 +162,11 @@ struct Bridge final : wxTimer {
     close();
   }
   void close() {
+    agentPreview.reset();
+#ifdef _WIN32
+    if (host.owner)
+      RemovePropW(host.owner, L"Kadr.Draft");
+#endif
     if (window)
       window->Destroy();
     window = nullptr;
@@ -262,6 +225,9 @@ struct Bridge final : wxTimer {
     if (c->project->VideoProvider())
       meta["time_ms"] =
           c->videoController->TimeAtFrame(c->videoController->GetFrameN());
+#ifdef _WIN32
+    host.describe(c->parent, meta);
+#endif
     return {{"snapshot", meta}, {"doc", source}};
   }
   void parse(const Json &q, AssFile &draft) {
@@ -321,13 +287,13 @@ struct Bridge final : wxTimer {
     // borders, opacity, positioning and animation in the subtitle renderer.
     VideoFrame copy = raw;
     renderer->DrawSubtitles(copy, c->videoController->TimeAtFrame(n) / 1000.);
-    return scaledImage(copy);
+    return GetImage(copy);
   }
   wxImage frame(int n, bool draw, bool live = false) {
     auto f = c->project->VideoProvider()->GetFrame(
         n, c->videoController->TimeAtFrame(n), !live);
     check(bool(f), "Cannot decode frame");
-    return draw ? render(*f, n) : scaledImage(*f);
+    return draw ? render(*f, n) : GetImage(*f);
   }
   void refresh() {
     int n = c->videoController->GetFrameN();
@@ -652,9 +618,25 @@ struct Bridge final : wxTimer {
                    {"frame", n},
                    {"duration_ms", vc.TimeAtFrame(count)},
                    {"frames", count}};
+      bool shared = false;
+#ifdef _WIN32
+      if (host.owner && a.value("image", false) &&
+          q.value("studio", uint64_t(0)) ==
+              reinterpret_cast<uintptr_t>(host.owner)) {
+        auto f = provider->GetFrame(n, t, static_cast<bool>(agentPreview));
+        if (f && agentPreview) {
+          VideoFrame copy = *f;
+          agentPreview->DrawSubtitles(copy, t / 1000.);
+          shared = host.send(copy, meta);
+          meta["draft"] = true;
+        } else if (f) {
+          shared = host.send(*f, meta);
+        }
+      }
+#endif
       Json items = Json::array({{{"type", "text"}, {"text", meta.dump()}}});
-      if (a.value("image", false))
-        appendImage(items, frame(n, false, true), 82);
+      if (!shared && a.value("image", false))
+        appendImage(items, frame(n, false, true), 95);
       Json reply;
       reply["content"] = std::move(items);
       return reply;
@@ -674,6 +656,13 @@ struct Bridge final : wxTimer {
       bool enabled = a.value("enabled", true);
       if (enabled) {
         load(q);
+#ifdef _WIN32
+        if (host.owner) {
+          agentPreview = std::move(renderer);
+          SetPropW(host.owner, L"Kadr.Draft", reinterpret_cast<HANDLE>(1));
+          return {{ "enabled", true }};
+        }
+#endif
         last = -1;
         refresh();
       } else
@@ -703,7 +692,7 @@ struct Bridge final : wxTimer {
       if (mode != "ass") {
         items.push_back(
             {{"type", "text"}, {"text", std::to_string(ms) + " ms raw"}});
-        appendImage(items, scaledImage(*raw));
+        appendImage(items, GetImage(*raw));
       }
       if (mode != "raw") {
         items.push_back(
@@ -716,6 +705,10 @@ struct Bridge final : wxTimer {
     return reply;
   }
   void poll() {
+#ifdef _WIN32
+    if (!host.update(c))
+      return;
+#endif
     int interval =
         (c->videoController->IsPlaying() || steady_clock::now() < activeUntil)
             ? 12
@@ -748,6 +741,21 @@ struct Bridge final : wxTimer {
     Json result;
     try {
       result = run(q);
+#ifdef _WIN32
+      if (host.owner && q.value("studio", uint64_t(0)) !=
+                            reinterpret_cast<uintptr_t>(host.owner)) {
+        auto op = q.at("op").get<std::string>();
+        if (op == "project_preview" || op == "video_seek" ||
+            op == "video_player")
+          SetPropW(host.owner, L"Kadr.Frame", reinterpret_cast<HANDLE>(1));
+        if (op == "project_publish" || op == "project_open" ||
+            op == "project_new" || op == "project_close" ||
+            op == "project_select" || op == "editor_undo" ||
+            op == "editor_redo" || op == "audio_open" || op == "video_open" ||
+            op == "project_save" || op == "project_save_as")
+          SetPropW(host.owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
+      }
+#endif
     } catch (const agi::Exception &e) {
       result = {{"error", e.GetMessage()}};
     } catch (const std::exception &e) {

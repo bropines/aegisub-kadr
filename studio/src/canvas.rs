@@ -8,13 +8,283 @@ use serde_json::{json, Value};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
-const MINT: Color32 = Color32::from_rgb(0x51, 0xdf, 0xc4);
-const INK: Color32 = Color32::from_rgb(9, 14, 20);
+const ACCENT: Color32 = Color32::from_rgb(0x9e, 0xb4, 0xff);
+const INK: Color32 = Color32::from_rgb(25, 26, 30);
 
 #[derive(Default)]
 pub struct CanvasState {
     // Deliberately no texture, decoded frame, document copy or glyph cache here.
     drag: Option<Drag>,
+    // Zoom is expressed in physical display pixels per source pixel. 0 = Fit.
+    source: Vec2,
+    zoom: f32,
+    offset: Vec2, // offset of image centre relative to viewport, in image fractions
+    panning: bool,
+}
+
+impl CanvasState {
+    /// Call when the player reports original video dimensions. Preview frames
+    /// can be downsampled during playback without affecting the camera.
+    pub fn set_source_size(&mut self, w: u32, h: u32) {
+        let size = if w == 0 || h == 0 {
+            Vec2::ZERO
+        } else {
+            vec2(w as f32, h as f32)
+        };
+        if size != self.source {
+            *self = Self {
+                source: size,
+                ..Default::default()
+            };
+        }
+    }
+
+    fn fit(&mut self) {
+        self.zoom = 0.;
+        self.offset = Vec2::ZERO;
+        self.drag = None;
+        self.panning = false;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Viewport {
+    outer: Rect,
+    pixels: Vec2,
+    ppp: f32,
+}
+
+impl Viewport {
+    fn fit(self) -> f32 {
+        (self.outer.size() / self.pixels).min_elem() * self.ppp
+    }
+
+    fn zoom(self, state: &CanvasState) -> f32 {
+        if state.zoom > 0. {
+            state.zoom
+        } else {
+            self.fit()
+        }
+    }
+
+    fn frame(self, state: &CanvasState) -> Rect {
+        let size = self.pixels * (self.zoom(state) / self.ppp);
+        let mut origin = self.outer.center() - size * 0.5 + state.offset * size;
+        // Align the first texel to a physical pixel edge. In particular at
+        // 1:1, an odd-sized source in an even viewport must not blur.
+        if state.zoom > 0. {
+            origin = ((origin.to_vec2() * self.ppp).round() / self.ppp).to_pos2();
+        }
+        Rect::from_min_size(origin, size)
+    }
+
+    fn place(self, state: &mut CanvasState, offset: Vec2) {
+        let size = self.pixels * (self.zoom(state) / self.ppp);
+        // Keep the entire viewport covered on a zoomed axis. If an axis fits,
+        // allow movement within its letterbox, but never crop the fitting axis.
+        let limit = (size - self.outer.size()).abs() * 0.5;
+        state.offset = offset.clamp(-limit, limit) / size;
+    }
+
+    fn zoom_at(self, state: &mut CanvasState, point: Pos2, factor: f32) {
+        let old = self.frame(state);
+        let anchor = old.clamp(point);
+        let uv = (anchor - old.center()) / old.size();
+        let wanted = self.zoom(state) * factor;
+        let new = wanted.clamp((self.fit() * 0.2).min(0.1), self.fit().max(16.));
+        state.zoom = new;
+        self.place(
+            state,
+            anchor - self.outer.center() - uv * self.pixels * (new / self.ppp),
+        );
+    }
+
+    fn interact(self, ui: &egui::Ui, state: &mut CanvasState, toolbar: Rect) {
+        let (pointer, middle, pressed, delta, wheel, reset, enabled) = ui.input(|i| {
+            (
+                i.pointer.hover_pos(),
+                i.pointer.button_down(PointerButton::Middle),
+                i.pointer.button_pressed(PointerButton::Middle),
+                i.pointer.delta(),
+                i.raw_scroll_delta.y,
+                i.pointer.button_double_clicked(PointerButton::Primary),
+                i.focused && !i.modifiers.command,
+            )
+        });
+        if !enabled || !ui.is_enabled() {
+            state.panning = false;
+            return;
+        }
+        let hover =
+            pointer.filter(|&pt| ui.rect_contains_pointer(self.outer) && !toolbar.contains(pt));
+        if hover.is_some() && reset {
+            state.fit();
+            return;
+        }
+        if state.drag.is_some() {
+            return;
+        }
+        if let Some(pt) = hover.filter(|_| wheel != 0. && !middle) {
+            self.zoom_at(state, pt, (wheel / 210.).clamp(-1., 1.).exp());
+        }
+        if pressed {
+            state.panning = hover.is_some();
+        }
+        if state.panning {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            if !pressed {
+                let size = self.frame(state).size();
+                self.place(state, state.offset * size + delta);
+            }
+        }
+        if !middle {
+            state.panning = false;
+        }
+        // A window resize or a change in DPI can shrink the available pan.
+        if state.zoom > 0. {
+            self.place(state, state.offset * self.frame(state).size());
+        }
+    }
+
+    fn tools(
+        self,
+        ui: &mut egui::Ui,
+        p: &Painter,
+        parent: egui::Id,
+        state: &mut CanvasState,
+        bar: Rect,
+    ) {
+        if !bar.is_positive() {
+            return;
+        }
+        let zoom = self.zoom(state);
+        let percent = if zoom < 0.1 {
+            format!("{:.1} %", 100. * zoom)
+        } else {
+            format!("{:.0} %", 100. * zoom)
+        };
+        p.rect_filled(bar, 7, Color32::from_rgba_unmultiplied(25, 26, 30, 237));
+        p.rect_stroke(
+            bar,
+            7,
+            (1., Color32::from_white_alpha(43)),
+            StrokeKind::Inside,
+        );
+        let mut x = bar.left() + 3.;
+        for (i, (width, text, hint)) in [
+            (23., "−", "Уменьшить"),
+            (
+                53.,
+                percent.as_str(),
+                "Колесо меняет масштаб у курсора. Для панорамы удерживайте среднюю кнопку мыши.",
+            ),
+            (23., "+", "Увеличить"),
+            (
+                36.,
+                "1:1",
+                "Один пиксель видео на один физический пиксель экрана",
+            ),
+            (64., "Вписать", "Вписать в окно двойным щелчком по кадру"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let r = Rect::from_min_size(pos2(x, bar.top() + 3.), vec2(width, 23.));
+            x += width;
+            let response = ui
+                .interact(
+                    r,
+                    parent.with(("zoom", i)),
+                    if i == 1 {
+                        Sense::hover()
+                    } else {
+                        Sense::click()
+                    },
+                )
+                .on_hover_text(hint);
+            let active = (i == 3 && state.zoom == 1.) || (i == 4 && state.zoom == 0.);
+            let mut fg = if active {
+                ACCENT
+            } else {
+                Color32::from_gray(223)
+            };
+            if response.hovered() && i != 1 {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                p.rect_filled(r, 4, Color32::from_white_alpha(26));
+                fg = Color32::WHITE;
+            } else if active {
+                p.rect_filled(r, 4, ACCENT.linear_multiply(0.14));
+            }
+            if i == 0 || i == 2 {
+                let center = r.center();
+                p.hline(center.x - 4.5..=center.x + 4.5, center.y, (1.4, fg));
+                if i == 2 {
+                    p.vline(center.x, center.y - 4.5..=center.y + 4.5, (1.4, fg));
+                }
+            } else {
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    text,
+                    FontId::proportional(12.),
+                    fg,
+                );
+            }
+            if response.clicked() {
+                match i {
+                    0 => self.zoom_at(state, self.outer.center(), 0.8),
+                    2 => self.zoom_at(state, self.outer.center(), 1.25),
+                    3 => {
+                        state.zoom = 1.;
+                        state.offset = Vec2::ZERO;
+                    }
+                    4 => state.fit(),
+                    _ => {}
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+}
+
+fn empty(p: &Painter, outer: Rect) {
+    if outer.width() < 150. || outer.height() < 58. {
+        return;
+    }
+    let center = outer.center();
+    if outer.height() > 128. {
+        let c = center - vec2(0., 35.);
+        let film = Rect::from_center_size(c, vec2(54., 37.));
+        p.rect_filled(film, 7, Color32::from_rgb(39, 44, 58));
+        p.rect_stroke(
+            film,
+            7,
+            (1., Color32::from_rgb(76, 85, 110)),
+            StrokeKind::Inside,
+        );
+        for x in [-20., 20.] {
+            for y in [-10., 0., 10.] {
+                p.rect_filled(Rect::from_center_size(c + vec2(x, y), vec2(4., 5.)), 1, INK);
+            }
+        }
+        p.add(egui::Shape::convex_polygon(
+            vec![c + vec2(-4., -7.), c + vec2(-4., 7.), c + vec2(7., 0.)],
+            ACCENT,
+            Stroke::NONE,
+        ));
+    }
+    let text = if outer.width() > 230. {
+        "Перетащите видео сюда"
+    } else {
+        "Нет видео"
+    };
+    p.text(
+        center + vec2(0., 6.),
+        Align2::CENTER_CENTER,
+        text,
+        FontId::proportional(15.),
+        Color32::from_rgb(192, 196, 207),
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -332,16 +602,15 @@ impl Drag {
         let middle = self.frame.center();
         if self.handle == [0, 0] {
             for i in 0..2 {
-                let keep = old.size()[i].min(24.) * 0.5;
                 let mut d = delta[i];
                 let adjustment = middle[i] - old.center()[i] - d;
                 if !mods.alt && d.abs() > 0.05 && adjustment.abs() < 6. {
                     d += adjustment;
                 }
-                d = d.clamp(
-                    self.frame.min[i] + keep - old.max[i],
-                    self.frame.max[i] - keep - old.min[i],
-                );
+                let near = self.frame.min[i] - old.min[i];
+                let far = self.frame.max[i] - old.max[i];
+                // Oversized captions can slide between their two edge limits.
+                d = d.clamp(near.min(far), near.max(far));
                 next.min[i] += d;
                 next.max[i] += d;
             }
@@ -352,13 +621,20 @@ impl Drag {
             for i in 0..2 {
                 let base = old.size()[i];
                 low[i] = (4. / base).min(1.).max(0.1 / scale[i]);
-                high[i] = (self.frame.size()[i] * 5. / base)
-                    .max(1.)
-                    .min(65535. / scale[i]);
+                let available = if self.handle[i] < 0 {
+                    old.max[i] - self.frame.min[i]
+                } else {
+                    self.frame.max[i] - old.min[i]
+                };
+                high[i] = (available / base).clamp(low[i], 65535. / scale[i]);
                 factor[i] =
                     (1. + delta[i] * f32::from(self.handle[i]) / base).clamp(low[i], high[i]);
             }
-            if mods.shift && self.handle[0] != 0 && self.handle[1] != 0 {
+            if mods.shift
+                && self.handle[0] != 0
+                && self.handle[1] != 0
+                && low.max_elem() <= high.min_elem()
+            {
                 let axis = usize::from(delta.y.abs() > delta.x.abs());
                 factor = Vec2::splat(factor[axis].clamp(low.max_elem(), high.min_elem()));
             }
@@ -383,7 +659,7 @@ fn badge(p: &Painter, frame: Rect, avoid: Rect, message: &str) {
         return;
     }
     let mut bounds = Rect::from_min_size(frame.min + Vec2::splat(8.), sz);
-    if bounds.intersects(avoid.expand(8.)) {
+    if bounds.intersects(avoid.expand(8.)) || sz.x + 232. > frame.width() {
         bounds = bounds.translate(vec2(0., frame.height() - sz.y - 16.));
     }
     p.rect_filled(bounds, 5, Color32::from_black_alpha(205));
@@ -397,11 +673,11 @@ fn draw_box(p: &Painter, r: Rect, hover: Option<[i8; 2]>) {
         Stroke::new(3.0_f32, Color32::from_black_alpha(165)),
         StrokeKind::Middle,
     );
-    p.rect_stroke(r, 1, Stroke::new(1.25_f32, MINT), StrokeKind::Middle);
+    p.rect_stroke(r, 1, Stroke::new(1.25_f32, ACCENT), StrokeKind::Middle);
     for (direction, pt) in handles(r) {
         let hovered = hover == Some(direction);
         let b = Rect::from_center_size(pt, Vec2::splat(if hovered { 10. } else { 7. }));
-        p.rect_filled(b, 1, if hovered { Color32::WHITE } else { MINT });
+        p.rect_filled(b, 1, if hovered { Color32::WHITE } else { ACCENT });
         p.rect_stroke(b, 1, (1., INK), StrokeKind::Outside);
     }
 }
@@ -444,48 +720,80 @@ pub fn show(
     let (outer, area) = ui.allocate_exact_size(size.max(Vec2::ZERO), Sense::hover());
     let p = ui.painter_at(outer);
     p.rect_filled(outer, 6, INK);
-    let prev = state.drag.take();
     if outer.size().min_elem() < 1. {
+        state.drag = None;
         return None;
     }
     let Some(texture) = texture else {
-        if outer.width() > 140. && outer.height() > 48. {
-            p.text(
-                outer.center(),
-                Align2::CENTER_CENTER,
-                "Нет кадра",
-                FontId::proportional(14.),
-                Color32::from_rgb(146, 160, 173),
-            );
-        }
+        state.fit();
+        empty(&p, outer);
         return None;
     };
-    let pixels = texture.size_vec2();
+    let pixels = if state.source.min_elem() > 0. {
+        state.source
+    } else {
+        texture.size_vec2()
+    };
     if pixels.min_elem() <= 0. {
         return None;
     }
-    let frame = Rect::from_center_size(outer.center(), pixels * (outer.size() / pixels).min_elem());
+    let view = Viewport {
+        outer,
+        pixels,
+        ppp: ui.ctx().pixels_per_point(),
+    };
+    let bar = if outer.width() >= 225. && outer.height() >= 85. {
+        Rect::from_min_size(outer.right_top() + vec2(-215., 10.), vec2(205., 29.))
+    } else {
+        Rect::NOTHING
+    };
+    view.interact(ui, state, bar);
+    let frame = view.frame(state);
     p.image(
         texture.id(),
         frame,
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
     );
-    if !active || line["comment"] == true || frame.size().min_elem() < 30. {
+    let edit = if active && !state.panning && ui.is_enabled() {
+        overlay(ui, &area, frame, line, res, state, bar)
+    } else {
+        state.drag = None;
+        None
+    };
+    view.tools(ui, &p, area.id, state, bar);
+    edit
+}
+
+fn overlay(
+    ui: &mut egui::Ui,
+    area: &egui::Response,
+    frame: Rect,
+    line: &Value,
+    res: [f32; 2],
+    state: &mut CanvasState,
+    toolbar: Rect,
+) -> Option<Value> {
+    let prev = state.drag.take();
+    if line["comment"] == true || frame.size().min_elem() < 30. {
         return None;
     }
+    let visible = frame.intersect(area.rect).intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return None;
+    }
+    let p = ui.painter_at(visible);
     let id = line["id"].as_u64().filter(|n| *n > 0)?;
     let raw = line["text"].as_str()?;
     let res = Vec2::from(res);
     if !res.is_finite() || res.min_elem() < 1. || res.max_elem() > 65535. {
         return None;
     }
-    let p = p.with_clip_rect(frame.intersect(p.clip_rect()));
     let Some(label) = Label::parse(line, res) else {
         if area.hovered() && !raw.is_empty() {
             badge(
                 &p,
-                frame,
+                visible,
                 Rect::NOTHING,
                 "Сложная разметка  ·  Правка в ASS",
             );
@@ -512,7 +820,7 @@ pub fn show(
         return None;
     }
     let original = Rect::from_min_size(frame.min + label.position * ratio - sz * label.anchor, sz);
-    let target = original.expand(7.).intersect(frame);
+    let target = original.expand(7.).intersect(visible);
     if !target.is_positive() {
         return None;
     }
@@ -535,7 +843,7 @@ pub fn show(
     });
     let mut dragging = prev.filter(|d| d.key == key && d.frame == frame);
     if response.drag_started_by(PointerButton::Primary) {
-        if let Some(origin) = press.filter(|pt| target.contains(*pt)) {
+        if let Some(origin) = press.filter(|pt| target.contains(*pt) && !toolbar.contains(*pt)) {
             dragging = Some(Drag {
                 key,
                 frame,
@@ -548,16 +856,19 @@ pub fn show(
         dragging = None;
     }
     let drag = dragging.zip(pointer);
-    let hover = drag
-        .map(|(d, _)| d.handle)
-        .or_else(|| response.hover_pos().map(|pos| hit(original, pos)));
+    let hover = drag.map(|(d, _)| d.handle).or_else(|| {
+        response
+            .hover_pos()
+            .filter(|pos| !toolbar.contains(*pos))
+            .map(|pos| hit(original, pos))
+    });
     if let Some(handle) = hover {
         ui.ctx().set_cursor_icon(cursor(handle));
     }
     let mut output = None;
     let mut bounds = original;
     if let Some((d, point)) = drag {
-        bounds = d.apply(original, point, label.scale, mods);
+        bounds = d.apply(original, visible.clamp(point), label.scale, mods);
         if down {
             state.drag = Some(d);
         }
@@ -576,7 +887,7 @@ pub fn show(
                 a[axis] = frame.center()[axis];
                 b[axis] = a[axis];
                 let color = if (bounds.center()[axis] - a[axis]).abs() < 0.5 {
-                    MINT
+                    ACCENT
                 } else {
                     Color32::from_white_alpha(85)
                 };
@@ -588,7 +899,7 @@ pub fn show(
             }
             badge(
                 &p,
-                frame,
+                visible,
                 bounds,
                 &format!(
                     "X {:.0}    Y {:.0}    ·    {:.1}% × {:.1}%",
@@ -599,7 +910,7 @@ pub fn show(
     } else if hover.is_some() {
         badge(
             &p,
-            frame,
+            visible,
             bounds,
             "Shift  ·  Пропорции     Alt  ·  Без привязки",
         );
@@ -612,6 +923,159 @@ pub fn show(
 mod tests {
     use super::*;
     use egui::{Event, Modifiers};
+    #[test]
+    fn one_to_one_uses_native_pixels_and_aligns_odd_sources() {
+        for ppp in [1., 1.25, 1.5, 2., 2.25] {
+            let mut s = CanvasState::default();
+            s.set_source_size(1921, 1081);
+            s.zoom = 1.;
+            s.set_source_size(1921, 1081);
+            let v = Viewport {
+                outer: Rect::from_min_size(pos2(13.23, 7.77), vec2(790., 413.)),
+                pixels: s.source,
+                ppp,
+            };
+            let frame = v.frame(&s);
+            assert!((frame.size() * ppp - s.source).abs().max_elem() < 0.001);
+            let pt = frame.min.to_vec2() * ppp;
+            assert!((pt - pt.round()).abs().max_elem() < 0.001);
+            s.set_source_size(1920, 1080);
+            assert_eq!(s.zoom, 0.);
+        }
+    }
+
+    #[test]
+    fn zoom_preserves_cursor_and_pan_cannot_lose_video() {
+        let mut s = CanvasState::default();
+        let v = Viewport {
+            outer: Rect::from_min_size(pos2(50., 20.), vec2(800., 450.)),
+            pixels: vec2(1920., 1080.),
+            ppp: 1.5,
+        };
+        let before = v.frame(&s);
+        let cursor = pos2(350., 340.);
+        let uv = (cursor - before.min) / before.size();
+        v.zoom_at(&mut s, cursor, 1.8);
+        let after = v.frame(&s);
+        assert!(cursor.distance(after.min + uv * after.size()) < 0.6);
+        v.place(&mut s, vec2(1e6, -1e6));
+        let panned = v.frame(&s);
+        assert!(panned.expand(0.5).contains_rect(v.outer));
+        s.fit();
+        assert_eq!(v.frame(&s), before);
+    }
+
+    #[test]
+    fn move_and_resize_stay_in_source_frame() {
+        let frame = Rect::from_min_size(pos2(30., 25.), vec2(450., 300.));
+        let old = Rect::from_min_size(pos2(160., 40.), vec2(120., 70.));
+        for handle in [[0, 0], [-1, -1], [1, 1], [0, 1], [1, 0]] {
+            let d = Drag {
+                key: 0,
+                frame,
+                origin: old.center(),
+                handle,
+            };
+            for corner in [pos2(-1e5, -1e5), pos2(1e5, 1e5), pos2(-1e5, 1e5)] {
+                let b = d.apply(old, corner, Vec2::splat(100.), Modifiers::NONE);
+                assert!(frame.expand(0.01).contains_rect(b));
+            }
+        }
+    }
+
+    #[test]
+    fn physical_zoom_and_middle_pan_edit_with_the_same_transform() {
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture(
+            "reduced",
+            egui::ColorImage::new([32, 18], INK),
+            Default::default(),
+        );
+        let mut s = CanvasState::default();
+        s.set_source_size(1280, 720);
+        let tick = |s: &mut CanvasState, events: Vec<Event>| {
+            let mut answer = None;
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 270.))),
+                events,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .native_pixels_per_point = Some(2.);
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        let line = json!({"id":4,"text":r"{\an5\pos(640,360)\fs48}Кадр"});
+                        answer = show(
+                            ui,
+                            vec2(480., 270.),
+                            Some(&texture),
+                            &line,
+                            [1280., 720.],
+                            true,
+                            s,
+                        );
+                    });
+            });
+            answer
+        };
+        let button = |pos, button, pressed| Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let left = PointerButton::Primary;
+        let middle = PointerButton::Middle;
+        tick(&mut s, vec![]);
+        let ratio = pos2(386., 24.);
+        tick(
+            &mut s,
+            vec![Event::PointerMoved(ratio), button(ratio, left, true)],
+        );
+        tick(&mut s, vec![button(ratio, left, false)]);
+        assert_eq!(s.zoom, 1.);
+        let center = pos2(240., 135.);
+        let start = pos2(260., 145.);
+        tick(
+            &mut s,
+            vec![Event::PointerMoved(center), button(center, middle, true)],
+        );
+        tick(&mut s, vec![Event::PointerMoved(start)]);
+        tick(&mut s, vec![button(start, middle, false)]);
+        assert!(s.offset.x > 0.);
+        tick(&mut s, vec![button(start, left, true)]);
+        let end = pos2(270., 160.);
+        tick(&mut s, vec![Event::PointerMoved(end)]);
+        let edit = tick(&mut s, vec![button(end, left, false)]);
+        assert_eq!(
+            edit,
+            Some(json!({"id":4,"text":r"{\an5\pos(660,390)\fs48}Кадр","raw":true}))
+        );
+        let point = pos2(180., 220.);
+        tick(
+            &mut s,
+            vec![
+                Event::PointerMoved(point),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., 60.),
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        assert!(s.zoom > 1.);
+        for _ in 0..2 {
+            tick(&mut s, vec![button(point, left, true)]);
+            tick(&mut s, vec![button(point, left, false)]);
+        }
+        assert_eq!(s.zoom, 0.);
+        assert_eq!(s.offset, Vec2::ZERO);
+    }
     #[test]
     fn block_resize_preserves_path_and_style() {
         let raw = r"{KadrBlock}{\an7\pos(10,30)\bord0\shad0\fscx100\fscy100\frz0\1c&H33CCAA&\alpha&H80&\p1}m 0 0 l 180 0 180 35 0 35{\p0}";
@@ -767,6 +1231,6 @@ mod tests {
             Some(json!({"id":72,"text":r"{\an5\pos(800,440)\fs96}Кадр","raw":true}))
         );
         assert_eq!(tick(vec![]), None);
-        assert!(std::mem::size_of::<CanvasState>() <= 64);
+        assert!(std::mem::size_of::<CanvasState>() <= 96);
     }
 }

@@ -6,12 +6,13 @@ use eframe::egui::{
 };
 use serde_json::Value;
 
-const BASE: Color32 = Color32::from_rgb(0x13, 0x18, 0x20);
-const RULE: Color32 = Color32::from_rgb(0x2a, 0x34, 0x42);
-const MUTED: Color32 = Color32::from_rgb(0x9b, 0xab, 0xbe);
+const BASE: Color32 = Color32::from_rgb(0x19, 0x1a, 0x1e);
+const RULE: Color32 = Color32::from_rgb(0x33, 0x35, 0x3e);
+const MUTED: Color32 = Color32::from_rgb(0xaa, 0xaf, 0xc0);
 const LIGHT: Color32 = Color32::from_rgb(0xea, 0xf0, 0xf8);
-const ACCENT: Color32 = Color32::from_rgb(0x51, 0xdf, 0xc4);
-const ACTIVE: Color32 = Color32::from_rgb(0x18, 0x4c, 0x4d);
+const ACCENT: Color32 = Color32::from_rgb(0x9e, 0xb4, 0xff);
+const ACTIVE: Color32 = Color32::from_rgb(0x31, 0x3e, 0x62);
+const PLAYHEAD: Color32 = Color32::from_rgb(0xff, 0xae, 0x71);
 const MIN_SPAN: f64 = 250.0;
 const ASS_MAX: i64 = 3_599_999_990;
 
@@ -65,6 +66,10 @@ impl Cue {
 #[derive(Clone, Copy, Debug)]
 enum Drag {
     Scrub,
+    Range {
+        cue: Cue,
+        anchor: i64,
+    },
     Pan {
         x: f32,
         from: f64,
@@ -100,10 +105,32 @@ impl View {
     }
 }
 
+#[derive(PartialEq)]
+struct LayoutKey {
+    source: usize,
+    count: usize,
+    area: Rect,
+    selected: usize,
+    active: Option<Cue>,
+    from: f64,
+    span: f64,
+}
+
+fn time_range(index: usize, first: i64, last: i64, duration: i64) -> Cue {
+    let limit = (duration / 10 * 10).max(10);
+    let at = |ms: i64| ((ms + 5) / 10 * 10).clamp(0, limit);
+    let start = at(first.min(last)).min(limit - 10);
+    let end = at(first.max(last)).max(start + 10);
+    Cue { index, start, end }
+}
+
 pub struct TimelineState {
     from: f64,
     span: f64,
     follow: bool,
+    snap: bool,
+    ms_per_point: f64,
+    layout_key: Option<LayoutKey>,
     drag: Option<Drag>,
     // Reuse visible geometry without copying dialogue text or the audio buffer.
     cues: Vec<Cue>,
@@ -116,6 +143,9 @@ impl Default for TimelineState {
             from: 0.,
             span: 0.,
             follow: true,
+            snap: true,
+            ms_per_point: 1.,
+            layout_key: None,
             drag: None,
             cues: Vec::new(),
             boxes: Vec::new(),
@@ -124,6 +154,69 @@ impl Default for TimelineState {
 }
 
 impl TimelineState {
+    // Keep snap distance in screen points. A wide overview must not silently
+    // move a cue by seconds. Alt temporarily disables the magnet.
+    fn nearest(&self, ms: i64, except: usize, time: i64, enabled: bool) -> Option<i64> {
+        if !enabled {
+            return None;
+        }
+        let mut best = None;
+        let mut distance = (self.ms_per_point * 7.).round().clamp(1., 220.) as i64;
+        for target in self
+            .cues
+            .iter()
+            .filter(|c| c.index != except)
+            .flat_map(|c| [c.start, c.end])
+            .chain([time, 0])
+        {
+            let target = (target + 5) / 10 * 10;
+            let diff = (target - ms).abs();
+            if diff <= distance {
+                best = Some(target);
+                distance = diff - 1;
+            }
+        }
+        best
+    }
+    fn trim(
+        &self,
+        cue: Cue,
+        part: Part,
+        delta: f64,
+        time: i64,
+        duration: i64,
+        snap: bool,
+    ) -> (Cue, Option<i64>) {
+        let moved = cue.adjusted(part, delta, duration);
+        let mut result = (moved, None);
+        let mut distance = i64::MAX;
+        for (edge, t) in [(Part::Start, moved.start), (Part::End, moved.end)] {
+            if part != Part::Body && part != edge {
+                continue;
+            }
+            if let Some(target) = self.nearest(t, cue.index, time, snap) {
+                let shift = target - t;
+                let candidate = moved.adjusted(part, shift as f64, duration);
+                let actual = if edge == Part::Start {
+                    candidate.start
+                } else {
+                    candidate.end
+                };
+                if actual == target && shift.abs() < distance {
+                    result = (candidate, Some(actual));
+                    distance = shift.abs();
+                }
+            }
+        }
+        result
+    }
+    fn focus(&mut self, cue: Cue, duration: f64) {
+        let length = (cue.end - cue.start) as f64;
+        self.span = (length * 1.6).max(1000.).min(duration);
+        self.from = cue.start as f64 - (self.span - length) * 0.5;
+        self.follow = false;
+        self.constrain(duration);
+    }
     fn constrain(&mut self, duration: f64) {
         self.span = self.span.clamp(MIN_SPAN.min(duration), duration);
         self.from = self.from.clamp(0., duration - self.span);
@@ -144,6 +237,30 @@ impl TimelineState {
         }
     }
     fn layout(&mut self, lines: &[Value], area: Rect, selected: usize) {
+        // Studio swaps the whole Vec on each document refresh. The pointer is
+        // an identity hint only; never dereference it. Always verify visible
+        // cue timings to support edits in place as well.
+        let key = LayoutKey {
+            source: lines.as_ptr() as usize,
+            count: lines.len(),
+            area,
+            selected,
+            active: lines
+                .get(selected)
+                .and_then(|line| Cue::read(selected, line)),
+            from: self.from,
+            span: self.span,
+        };
+        if self.layout_key.as_ref() == Some(&key)
+            && self
+                .cues
+                .iter()
+                .all(|c| Cue::read(c.index, &lines[c.index]) == Some(*c))
+        {
+            return;
+        }
+        self.layout_key = Some(key);
+        self.ms_per_point = self.span / f64::from(area.width().max(1.));
         let view = self.view(area);
         self.cues.clear();
         self.boxes.clear();
@@ -192,7 +309,7 @@ impl TimelineState {
             if !rect.contains(p) {
                 return None;
             }
-            let grip = (rect.width() * 0.22).min(7.);
+            let grip = (rect.width() * 0.28).min(9.);
             let part = if p.x - rect.left() < grip {
                 Part::Start
             } else if rect.right() - p.x < grip {
@@ -251,7 +368,7 @@ fn grid(p: &Painter, view: View, ruler: Rect, bottom: f32) {
                 pos2(x + 5., ruler.center().y),
                 Align2::LEFT_CENTER,
                 stamp(t, major < 1000),
-                FontId::monospace(10.5),
+                FontId::monospace(11.5),
                 MUTED,
             );
         } else {
@@ -269,7 +386,7 @@ fn waveform(p: &Painter, peaks: &[f32], view: View, area: Rect, duration: i64, p
                 area.center(),
                 Align2::CENTER_CENTER,
                 "Нет аудиоданных",
-                FontId::proportional(11.),
+                FontId::proportional(12.),
                 MUTED,
             );
         }
@@ -287,17 +404,25 @@ fn waveform(p: &Painter, peaks: &[f32], view: View, area: Rect, duration: i64, p
         let start = ((offset + stride * col as f64) as usize).min(peaks.len() - 1);
         let end =
             ((offset + stride * (col + 1) as f64).ceil() as usize).clamp(start + 1, peaks.len());
-        let sample = peaks[start..end]
-            .iter()
-            .copied()
-            .fold(0., f32::max)
-            .clamp(0., 1.);
+        let sample = if stride < 1.0 {
+            // Interpolate neighbouring peak columns only when zoomed past the
+            // source envelope's resolution; no synthetic detail is introduced.
+            let centre =
+                (offset + stride * (col as f64 + 0.5) - 0.5).clamp(0., (peaks.len() - 1) as f64);
+            let left = centre as usize;
+            let right = (left + 1).min(peaks.len() - 1);
+            let mix = (centre - left as f64) as f32;
+            peaks[left] * (1. - mix) + peaks[right] * mix
+        } else {
+            peaks[start..end].iter().copied().fold(0., f32::max)
+        };
+        let sample = sample.clamp(0., 1.);
         let h = ((area.height() / 2. - 2.) * sample).max(0.5);
         let x = area.left() + col as f32 * 2. + 1.;
         let color = if x <= playhead {
-            Color32::from_rgb(63, 183, 165)
+            Color32::from_rgb(168, 193, 244)
         } else {
-            Color32::from_rgb(86, 123, 152)
+            Color32::from_rgb(114, 139, 190)
         };
         rule(p, x, mid - h, mid + h, color);
     }
@@ -348,52 +473,103 @@ fn paint_cue(
     let comment = line["comment"] == true;
     let fill = match (active, hovered, comment) {
         (true, _, _) => ACTIVE,
-        (_, true, _) => Color32::from_rgb(51, 77, 101),
+        (_, true, _) => Color32::from_rgb(62, 68, 87),
         (_, _, true) => Color32::from_rgb(53, 47, 70),
-        _ => Color32::from_rgb(35, 52, 71),
+        _ => Color32::from_rgb(44, 48, 60),
     };
     let edge = if active {
         ACCENT
     } else if comment {
         Color32::from_rgb(168, 139, 204)
     } else {
-        Color32::from_rgb(112, 154, 196)
+        Color32::from_rgb(140, 157, 195)
     };
     let b = r.shrink2(vec2((r.width() * 0.1).min(1.), 0.));
     p.rect_filled(b, 4., fill);
     if active || hovered {
         p.rect_stroke(b, 4., Stroke::new(1_f32, edge), StrokeKind::Inside);
     }
-    if b.width() > 8. {
-        for x in [b.left() + 3., b.right() - 3.] {
-            rule(
-                p,
-                x,
-                b.center().y - b.height() * 0.22,
-                b.center().y + b.height() * 0.22,
-                edge,
-            )
+    // The true trim handles belong to cue boundaries, not viewport edges.
+    if b.width() > 7. {
+        let grip_height = (b.height() - 8.).clamp(4., 20.);
+        for x in [b.left() + 3.6, b.right() - 3.6] {
+            if x < area.left() || x > area.right() {
+                continue;
+            }
+            let grip = Rect::from_center_size(
+                pos2(x, b.center().y),
+                vec2(if active || hovered { 2.5 } else { 1.5 }, grip_height),
+            );
+            p.rect_filled(
+                grip,
+                1.,
+                if active || hovered {
+                    edge
+                } else {
+                    edge.gamma_multiply(0.65)
+                },
+            );
         }
     }
     if shown.width() < 26. {
         return;
     }
-    let inner = shown.shrink2(vec2(7., 0.));
+    let inner = shown.shrink2(vec2(8., 0.));
     let p = p.with_clip_rect(inner);
     let id = line["id"].as_u64().unwrap_or(cue.index as u64 + 1);
-    let number = p.text(
-        inner.left_center(),
-        Align2::LEFT_CENTER,
-        format!("{id}"),
-        FontId::monospace(11.),
-        edge,
-    );
-    if inner.right() - number.right() > 16. {
+    let detailed = inner.height() >= 39. && inner.width() > 86.;
+    let primary_y = if detailed {
+        inner.center().y + 8.
+    } else {
+        inner.center().y
+    };
+    let text_left = if detailed {
+        let info = if inner.width() > 175. {
+            format!(
+                "#{id}   {}   {:.2} с",
+                stamp(cue.start, true),
+                (cue.end - cue.start) as f64 / 1000.
+            )
+        } else {
+            format!("#{id}   {:.2} с", (cue.end - cue.start) as f64 / 1000.)
+        };
         p.text(
-            number.right_center() + vec2(7., 0.),
+            pos2(inner.left(), inner.center().y - 9.),
             Align2::LEFT_CENTER,
-            label(line),
-            FontId::proportional(12.),
+            info,
+            FontId::monospace(11.5),
+            edge,
+        );
+        inner.left()
+    } else if inner.width() > 90. {
+        p.text(
+            inner.left_center(),
+            Align2::LEFT_CENTER,
+            format!("#{id}"),
+            FontId::monospace(11.5),
+            edge,
+        )
+        .right()
+            + 7.
+    } else {
+        inner.left()
+    };
+    if inner.width() < 28. {
+        p.text(
+            inner.center(),
+            Align2::CENTER_CENTER,
+            id.to_string(),
+            FontId::monospace(11.),
+            edge,
+        );
+    } else {
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(label(line), FontId::proportional(13.), LIGHT);
+        job.wrap = egui::text::TextWrapping::truncate_at_width((inner.right() - text_left).max(0.));
+        let galley = p.layout_job(job);
+        p.galley(
+            pos2(text_left, primary_y - galley.size().y * 0.5),
+            galley,
             LIGHT,
         );
     }
@@ -406,6 +582,7 @@ fn toolbar(
     view: View,
     time: i64,
     duration: i64,
+    active: Option<Cue>,
     state: &mut TimelineState,
 ) {
     let mut x = r.right() - 8.;
@@ -426,9 +603,9 @@ fn toolbar(
             if active {
                 ACTIVE
             } else if res.hovered() {
-                Color32::from_rgb(50, 65, 84)
+                Color32::from_rgb(54, 57, 68)
             } else {
-                Color32::from_rgb(33, 43, 56)
+                Color32::from_rgb(39, 41, 49)
             },
         );
         p.text(
@@ -442,7 +619,7 @@ fn toolbar(
     };
     if button(
         "fit",
-        58.,
+        62.,
         "Целиком",
         "Показать весь проект",
         state.span == duration as f64,
@@ -475,6 +652,28 @@ fn toolbar(
             state.constrain(duration as f64);
         }
     }
+    if let Some(cue) = active.filter(|_| r.width() > 445.) {
+        if button(
+            "cue",
+            76.,
+            "Реплика",
+            "Показать выбранную реплику целиком",
+            false,
+        ) {
+            state.focus(cue, duration as f64);
+        }
+    }
+    if r.width() > 520.
+        && button(
+            "snap",
+            72.,
+            "Магнит",
+            "Привязка к курсору и краям соседних реплик. Удерживайте Alt для точной правки.",
+            state.snap,
+        )
+    {
+        state.snap = !state.snap;
+    }
     let text_area = Rect::from_min_max(pos2(r.left() + 10., r.top()), pos2(x - 3., r.bottom()));
     if text_area.width() < 45. {
         return;
@@ -485,7 +684,7 @@ fn toolbar(
         Align2::LEFT_CENTER,
         stamp(time, true),
         FontId::monospace(13.),
-        ACCENT,
+        PLAYHEAD,
     );
     if text_area.width() > 191. {
         let length = p.text(
@@ -495,12 +694,12 @@ fn toolbar(
             FontId::monospace(11.5),
             MUTED,
         );
-        if x - length.right() > 370. {
+        if x - length.right() > 440. {
             p.text(
                 text_area.right_center() - vec2(12., 0.),
                 Align2::RIGHT_CENTER,
-                "Колесо — прокрутка     Ctrl + колесо — масштаб",
-                FontId::proportional(11.),
+                "Shift + мышь — границы реплики     Ctrl + колесо — масштаб",
+                FontId::proportional(12.),
                 MUTED,
             );
         }
@@ -547,8 +746,9 @@ pub fn show(
     };
     let time = time.clamp(0, duration);
     let duration_f = duration as f64;
+    let active = lines.get(selected).and_then(|r| Cue::read(selected, r));
     let header = if outer.height() >= 100. && outer.width() >= 235. {
-        31.
+        33.
     } else {
         0.
     };
@@ -570,8 +770,8 @@ pub fn show(
     let p = ui.painter_at(outer);
     p.rect_filled(outer, 5., BASE);
     if state.span == 0. {
-        state.span = (f64::from(bounds.width()) * 23.)
-            .clamp(5000., 30000.)
+        state.span = (f64::from(bounds.width()) * 14.)
+            .clamp(4500., 18000.)
             .min(duration_f);
         state.from = time as f64 - state.span * 0.25;
     }
@@ -584,7 +784,7 @@ pub fn show(
     state.constrain(duration_f);
     if header > 0. {
         let r = Rect::from_min_max(outer.min, bounds.right_top());
-        toolbar(ui, &p, r, state.view(bounds), time, duration, state);
+        toolbar(ui, &p, r, state.view(bounds), time, duration, active, state);
         p.line_segment(
             [r.left_bottom(), r.right_bottom()],
             Stroke::new(1_f32, RULE),
@@ -597,6 +797,9 @@ pub fn show(
         .interact_pointer_pos()
         .or_else(|| ui.input(|i| i.pointer.latest_pos()));
     let mut action = None;
+    let snap = state.snap && !ui.input(|i| i.modifiers.alt);
+    let shift = ui.input(|i| i.modifiers.shift);
+    let mut guide = None;
     if let Some(pos) = hover.filter(|_| state.drag.is_none()) {
         let (wheel, scale) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta()));
         if (scale - 1.).abs() > 0.00001 {
@@ -638,6 +841,14 @@ pub fn show(
                         from: view.from,
                         ms_per_point: scroll_scale,
                     }
+                } else if let Some(cue) =
+                    active.filter(|_| shift && (wave.contains(pos) || ruler.contains(pos)))
+                {
+                    let anchor = view.seek(pos.x, duration);
+                    let anchor = state
+                        .nearest(anchor, cue.index, time, snap)
+                        .unwrap_or(anchor);
+                    Drag::Range { cue, anchor }
                 } else if let Some((cue, part)) = state.hit(pos) {
                     Drag::Trim {
                         cue,
@@ -670,6 +881,19 @@ pub fn show(
     }
     if let (Some(drag), Some(pos)) = (state.drag, pointer) {
         match drag {
+            Drag::Range { cue, anchor } => {
+                if active != Some(cue) {
+                    state.drag = None;
+                } else {
+                    let t = view.seek(pos.x, duration);
+                    guide = state.nearest(t, cue.index, time, snap);
+                    let adjusted = time_range(cue.index, anchor, guide.unwrap_or(t), duration);
+                    if response.drag_stopped_by(PointerButton::Primary) && adjusted != cue {
+                        action = Some(Action::Edit(cue.index, adjusted.start, adjusted.end));
+                    }
+                    preview = Some(adjusted);
+                }
+            }
             Drag::Pan {
                 x,
                 from,
@@ -699,8 +923,15 @@ pub fn show(
                         state.constrain(duration_f);
                         ui.ctx().request_repaint();
                     }
-                    let adjusted =
-                        cue.adjusted(part, state.view(bounds).ms(pos.x) - grabbed_ms, duration);
+                    let (adjusted, target) = state.trim(
+                        cue,
+                        part,
+                        state.view(bounds).ms(pos.x) - grabbed_ms,
+                        time,
+                        duration,
+                        snap,
+                    );
+                    guide = target;
                     if response.drag_stopped_by(PointerButton::Primary) && adjusted != cue {
                         action = Some(Action::Edit(cue.index, adjusted.start, adjusted.end));
                     }
@@ -725,7 +956,7 @@ pub fn show(
                 part: Part::Body, ..
             }) => CursorIcon::Grabbing,
             Some(Drag::Trim { .. }) => CursorIcon::ResizeHorizontal,
-            Some(Drag::Scrub) => CursorIcon::Crosshair,
+            Some(Drag::Scrub | Drag::Range { .. }) => CursorIcon::Crosshair,
             None => match hovered {
                 Some((_, Part::Body)) => CursorIcon::Grab,
                 Some(_) => CursorIcon::ResizeHorizontal,
@@ -741,8 +972,8 @@ pub fn show(
         _ => time,
     };
     let cursor = view.x(play_time);
-    p.rect_filled(wave, 0., Color32::from_rgb(16, 21, 29));
-    let highlighted = preview.or_else(|| lines.get(selected).and_then(|r| Cue::read(selected, r)));
+    p.rect_filled(wave, 0., Color32::from_rgb(21, 22, 27));
+    let highlighted = preview.or(active);
     if let Some(cue) = highlighted {
         let r = Rect::from_min_max(
             pos2(view.x(cue.start), wave.top()),
@@ -750,7 +981,11 @@ pub fn show(
         )
         .intersect(wave);
         if r.is_positive() {
-            p.rect_filled(r, 0., Color32::from_rgba_unmultiplied(81, 223, 196, 20));
+            p.rect_filled(r, 0., Color32::from_rgba_unmultiplied(158, 180, 255, 24));
+            for ms in [cue.start, cue.end] {
+                let x = view.x(ms);
+                rule(&p, x, wave.top(), wave.bottom(), ACCENT.gamma_multiply(0.7));
+            }
         }
     }
     grid(&p, view, ruler, scroll.top());
@@ -810,8 +1045,16 @@ pub fn show(
             Color32::from_white_alpha(60),
         );
     }
+    if let Some(ms) = guide {
+        let x = view.x(ms);
+        p.line_segment(
+            [pos2(x, ruler.bottom()), pos2(x, scroll.top())],
+            Stroke::new(2_f32, ACCENT),
+        );
+        p.circle_filled(pos2(x, ruler.bottom() + 2.), 3., ACCENT);
+    }
     if cursor >= bounds.left() && cursor <= bounds.right() {
-        rule(&p, cursor, ruler.top(), scroll.top(), ACCENT);
+        rule(&p, cursor, ruler.top(), scroll.top(), PLAYHEAD);
         p.add(Shape::convex_polygon(
             vec![
                 pos2(cursor - 5., ruler.top()),
@@ -820,7 +1063,7 @@ pub fn show(
                 pos2(cursor, ruler.top() + 12.),
                 pos2(cursor - 5., ruler.top() + 7.),
             ],
-            ACCENT,
+            PLAYHEAD,
             Stroke::NONE,
         ));
     }
@@ -831,10 +1074,14 @@ pub fn show(
             stamp(cue.end, true),
             (cue.end - cue.start) as f64 / 1000.
         );
-        let center = (drag_rect.center().x).clamp(
-            ruler.left() + ruler.width().min(246.) / 2.,
-            ruler.right() - ruler.width().min(246.) / 2.,
-        );
+        let center = if ruler.width() <= 246. {
+            ruler.center().x
+        } else {
+            (drag_rect.center().x).clamp(
+                ruler.left() + ruler.width().min(246.) / 2.,
+                ruler.right() - ruler.width().min(246.) / 2.,
+            )
+        };
         let tag =
             Rect::from_center_size(pos2(center, ruler.center().y), vec2(246., ruler.height()));
         p.rect_filled(tag, 4., ACTIVE);
@@ -851,7 +1098,7 @@ pub fn show(
             Part::End => "Изменить конец",
             Part::Body => "Нажмите для выбора или перетащите",
         };
-        response.on_hover_text(format!(
+        response.on_hover_text_at_pointer(format!(
             "{}\n{}  —  {}\n{}",
             label(&lines[cue.index]),
             stamp(cue.start, true),
@@ -859,7 +1106,7 @@ pub fn show(
             help
         ));
     }
-    p.rect_filled(scroll, 0., Color32::from_rgb(15, 19, 26));
+    p.rect_filled(scroll, 0., Color32::from_rgb(17, 18, 22));
     let handle = thumb(scroll, view, duration);
     p.rect_filled(
         handle,
@@ -868,7 +1115,7 @@ pub fn show(
         {
             ACCENT
         } else {
-            Color32::from_rgb(70, 91, 112)
+            Color32::from_rgb(75, 79, 91)
         },
     );
     action
@@ -879,6 +1126,71 @@ mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, RawInput};
     use serde_json::json;
+    #[test]
+    fn snapping_handles_both_edges_without_warping_durations() {
+        let mut state = TimelineState {
+            span: 5000.,
+            ..Default::default()
+        };
+        let rows = [
+            json!({"start_ms":0,"end_ms":1000}),
+            json!({"start_ms":1200,"end_ms":2500}),
+        ];
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(1000., 60.));
+        state.layout(&rows, area, 1);
+        let cue = Cue::read(1, &rows[1]).unwrap();
+        let (moved, target) = state.trim(cue, Part::Body, -180., 3000, 5000, true);
+        assert_eq!(target, Some(1000));
+        assert_eq!((moved.start, moved.end), (1000, 2300));
+        assert_eq!(
+            state
+                .trim(cue, Part::Start, -180., 3000, 5000, false)
+                .0
+                .start,
+            1020
+        );
+        let (moved, target) = state.trim(cue, Part::End, 490., 3000, 5000, true);
+        assert_eq!(target, Some(3000));
+        assert_eq!((moved.start, moved.end), (1200, 3000));
+    }
+
+    #[test]
+    fn geometry_updates_after_edits_and_replacement() {
+        let mut state = TimelineState {
+            span: 2000.,
+            ..Default::default()
+        };
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(1000., 60.));
+        let mut rows = [json!({"start_ms":0,"end_ms":1000})];
+        state.layout(&rows, area, 0);
+        state.layout(&rows, area, 0);
+        assert_eq!(state.boxes[0].1.right(), 500.);
+        rows[0]["end_ms"] = json!(1360);
+        state.layout(&rows, area, 0);
+        assert_eq!(state.boxes[0].1.right(), 680.);
+        let other = [json!({"start_ms":2600,"end_ms":4800})];
+        state.layout(&other, area, 0);
+        assert!(state.boxes.is_empty());
+    }
+    #[test]
+    fn range_drag_works_in_reverse_and_quantizes() {
+        assert_eq!(
+            time_range(7, 1998, 301, 6000),
+            Cue {
+                index: 7,
+                start: 300,
+                end: 2000
+            }
+        );
+        assert_eq!(
+            time_range(7, 1998, 2003, 2000),
+            Cue {
+                index: 7,
+                start: 1990,
+                end: 2000
+            }
+        );
+    }
 
     #[test]
     fn drag_preserves_length_and_nonempty_intervals() {
@@ -953,11 +1265,16 @@ mod tests {
         let ctx = Context::default();
         let mut state = TimelineState::default();
         let rows = [json!({"id":1,"start_ms":500,"end_ms":1500,"segments":["Привет"]})];
+        let range = std::cell::Cell::new(false);
         let mut frame = |events: Vec<Event>| {
             let mut action = None;
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 240.))),
                 focused: true,
+                modifiers: egui::Modifiers {
+                    shift: range.get(),
+                    ..Default::default()
+                },
                 events,
                 ..Default::default()
             };
@@ -1000,5 +1317,14 @@ mod tests {
         let p = pos2(302., 70.);
         assert_eq!(frame(vec![Event::PointerMoved(p), button(p, true)]), None);
         assert_eq!(frame(vec![button(p, false)]), Some(Action::Seek(1510)));
+        range.set(true);
+        let p = pos2(360., 88.);
+        let q = pos2(140., 88.);
+        assert_eq!(frame(vec![Event::PointerMoved(p), button(p, true)]), None);
+        assert_eq!(frame(vec![Event::PointerMoved(q)]), None);
+        assert_eq!(
+            frame(vec![button(q, false)]),
+            Some(Action::Edit(0, 700, 1800))
+        );
     }
 }

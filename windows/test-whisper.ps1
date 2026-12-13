@@ -3,7 +3,7 @@
 # No editor or active project is required. All test output stays in an isolated folder.
 [CmdletBinding()]
 param(
-    [string]$Bundle = (Join-Path $PSScriptRoot '..\outputs\aegisub-kadr-next-windows-x64'),
+    [string]$Bundle = (Join-Path $PSScriptRoot '..\outputs\aegisub-kadr-0.5.0-windows-x64'),
     [Parameter(Mandatory)][string]$Wav,
     [string]$Model,
     [string]$Expect = 'Americans',
