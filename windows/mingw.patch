@@ -535,6 +535,15 @@
  #else
 --- a/src/crash_writer_minidump.cpp
 +++ b/src/crash_writer_minidump.cpp
+@@ -24,7 +24,7 @@
+ #include <libaegisub/util.h>
+ 
+ #include <atomic>
+-#include <boost/filesystem/fstream.hpp>
++#include <fstream>
+ #include <condition_variable>
+ #include <mutex>
+ #include <thread>
 @@ -32,7 +32,7 @@
  #include <DbgHelp.h>
  #include <Windows.h>
@@ -553,6 +562,15 @@
  	dump_thread->thread_id = GetCurrentThreadId();
  	dump_thread->start_cv.notify_all();
  	dump_thread->thread.join();
+@@ -140,7 +140,7 @@
+ }
+ 
+ void Write(std::string const& error) {
+-	boost::filesystem::ofstream file(crashlog_path, std::ios::app);
++	std::ofstream file(crashlog_path.c_str(), std::ios::app);
+ 	if (file.is_open()) {
+ 		file << agi::util::strftime("--- %y-%m-%d %H:%M:%S ------------------\n");
+ 		agi::format(file, "VER - %s\n", GetAegisubLongVersionString());
 --- a/libaegisub/windows/util_win.cpp
 +++ b/libaegisub/windows/util_win.cpp
 @@ -49,17 +49,7 @@
@@ -574,3 +592,52 @@
  
  void sleep_for(int ms) {
  	std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+--- a/libaegisub/common/io.cpp
++++ b/libaegisub/common/io.cpp
+@@ -24,7 +24,7 @@
+ #include "libaegisub/make_unique.h"
+ #include "libaegisub/util.h"
+ 
+-#include <boost/filesystem/fstream.hpp>
++#include <fstream>
+ #include <boost/filesystem/operations.hpp>
+ 
+ namespace agi {
+@@ -33,7 +33,7 @@
+ std::unique_ptr<std::istream> Open(fs::path const& file, bool binary) {
+ 	LOG_D("agi/io/open/file") << file;
+ 
+-	auto stream = agi::make_unique<boost::filesystem::ifstream>(file, (binary ? std::ios::binary : std::ios::in));
++	auto stream = agi::make_unique<std::ifstream>(file.c_str(), (binary ? std::ios::binary : std::ios::in));
+ 	if (stream->fail()) {
+ 		acs::CheckFileRead(file);
+ 		throw IOFatal("Unknown fatal error occurred opening " + file.string());
+@@ -48,7 +48,7 @@
+ {
+ 	LOG_D("agi/io/save/file") << file;
+ 
+-	fp = agi::make_unique<boost::filesystem::ofstream>(tmp_name, binary ? std::ios::binary : std::ios::out);
++	fp = agi::make_unique<std::ofstream>(tmp_name.c_str(), binary ? std::ios::binary : std::ios::out);
+ 	if (!fp->good()) {
+ 		acs::CheckDirWrite(file.parent_path());
+ 		acs::CheckFileWrite(file);
+--- a/libaegisub/common/log.cpp
++++ b/libaegisub/common/log.cpp
+@@ -19,7 +19,7 @@
+ #include "libaegisub/dispatch.h"
+ #include "libaegisub/util.h"
+ 
+-#include <boost/filesystem/fstream.hpp>
++#include <fstream>
+ #include <boost/filesystem/operations.hpp>
+ #include <boost/filesystem/path.hpp>
+ #include <boost/range/algorithm/remove_if.hpp>
+@@ -99,7 +99,7 @@
+ }
+ 
+ JsonEmitter::JsonEmitter(fs::path const& directory)
+-: fp(new boost::filesystem::ofstream(unique_path(directory/util::strftime("%Y-%m-%d-%H-%M-%S-%%%%%%%%.json"))))
++: fp(new std::ofstream(unique_path(directory/util::strftime("%Y-%m-%d-%H-%M-%S-%%%%%%%%.json")).c_str()))
+ {
+ }
+ 
