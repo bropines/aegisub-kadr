@@ -1,0 +1,40 @@
+name: Build Kadr
+on:
+  workflow_dispatch:
+  push:
+    paths: ['src/**', 'automation/**', 'Cargo.toml', 'smoke.ps1', '.github/workflows/build.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test
+      - run: cargo build --release
+      - shell: powershell
+        run: .\smoke.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kadr-windows
+          path: |
+            target/release/kadr.exe
+            automation/kadr.lua
+            README.md
+            smoke.ps1
+            Cargo.lock
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash build.sh
+      - run: sudo apt-get update && sudo apt-get install -y lua5.1
+      - run: lua5.1 tests/bridge.lua
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kadr-linux
+          path: |
+            target/release/kadr
+            automation/kadr.lua
+            README.md
+            Cargo.lock

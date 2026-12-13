@@ -1,0 +1,15 @@
+[package]
+name = "kadr"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+serde_json = "1"
+base64 = "0.22"
+tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["bmp", "jpeg"] }
+
+[profile.release]
+strip = true
+lto = "thin"
