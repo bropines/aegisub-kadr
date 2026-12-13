@@ -2,67 +2,70 @@ use super::*;
 use controls::{stamp, tool};
 impl Studio {
     fn header(&mut self, ui: &mut Ui) {
-        ui.horizontal_centered(|ui|{
- ui.spacing_mut().item_spacing.x=5.;
- let(r,_)=ui.allocate_exact_size(vec2(24.,24.),Sense::hover());
- let p=ui.painter();
- for (i,h) in [7.,13.,20.,10.,15.].iter().enumerate(){let x=r.left()+3.+i as f32*4.;p.vline(x,r.center().y-h/2. ..=r.center().y+h/2.,Stroke::new(2.4_f32,ACCENT));}
- ui.label(RichText::new("Kadr").strong().size(17.));
- ui.add_space(12.);
- ui.separator();
-            ui.menu_button("Проект", |ui| {
-                for (name, cmd) in [
-                    ("Новые субтитры", "project_new"),
-                    ("Открыть субтитры…", "project_open"),
-                    ("Открыть видео…","video_open"),("Открыть аудио…","audio_open"),
-                    ("Сохранить копию ASS…", "project_save_as"),
-                    ("Экспорт аудио WAV…", "wav"),
-                    ("Закрыть проект", "project_close"),
-                ] {
-                    if button(ui, name) {
-                        ui.close_menu();
-                        if matches!(cmd, "project_close" | "project_new") {
-                            self.send(cmd, json!({}))
-                        } else {
-                            self.open(cmd)
-                        }
-                    }
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            let (r, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+            let p = ui.painter();
+            for (i, h) in [7., 13., 20., 10., 15.].iter().enumerate() {
+                let x = r.left() + 3. + i as f32 * 4.;
+                p.vline(
+                    x,
+                    r.center().y - h / 2. ..=r.center().y + h / 2.,
+                    Stroke::new(2.4_f32, ACCENT),
+                );
+            }
+            ui.label(RichText::new("Kadr").strong().size(17.));
+            ui.add_space(12.);
+            ui.separator();
+            ui.menu_button("Проект", |ui| self.project_menu(ui));
+            if tool(ui, "file", "Субтитры", "Открыть субтитры   Ctrl+O") {
+                self.open("project_open")
+            }
+            if tool(ui, "video", "Видео", "Открыть видео") {
+                self.open("video_open")
+            }
+            if tool(ui, "audio", "Аудио", "Открыть дорожку") {
+                self.open("audio_open")
+            }
+            ui.separator();
+            if tool(ui, "undo", "", "Отменить действие в проекте   Ctrl+Z")
+            {
+                self.send("editor_undo", json!({}));
+            }
+            if tool(ui, "redo", "", "Повторить действие   Ctrl+Y") {
+                self.send("editor_redo", json!({}));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if tool(ui, "save", "Сохранить", "Сохранить проект   Ctrl+S")
+                {
+                    self.save()
                 }
                 ui.separator();
-                if button(ui,"Открыть полный редактор…") {
-                    ui.close_menu();
-                    self.run_action(65535);
+                if tool(ui, "mic", "Whisper", "Создать SRT из открытой аудиодорожки")
+                {
+                    self.whisper = true;
                 }
-                for (title,codex) in [("Скопировать MCP для Codex",true),("Скопировать MCP в JSON",false)]{
-                    if button(ui,title){
-                        let exe=backend::home().join("aegisub-kadr.exe");
-                        let args=json!(["--live","--bridge",backend::bridge()]);
-                        let cfg=if codex {
-                            format!("[mcp_servers.aegisub-kadr]\ncommand = {}\nargs = {}\ntool_timeout_sec = 3600",json!(exe),args)
-                        }else{
-                            serde_json::to_string_pretty(&json!({"mcpServers":{"aegisub-kadr":{"command":exe,"args":args}}})).unwrap()
-                        };
-                        ui.ctx().copy_text(cfg);
-                        self.status="Конфигурация MCP скопирована".into();
-                        self.error=false;
-                        ui.close_menu();
-                    }
+                if tool(
+                    ui,
+                    "sync",
+                    if self.connected {
+                        "MCP"
+                    } else {
+                        "Подключить"
+                    },
+                    "Обновить из редактора и получить опубликованные изменения агента",
+                ) {
+                    self.send(
+                        if self.connected {
+                            "project_pull"
+                        } else {
+                            "connect"
+                        },
+                        json!({}),
+                    );
                 }
             });
- if tool(ui,"file","Субтитры","Открыть субтитры   Ctrl+O"){self.open("project_open")}
- if tool(ui,"video","Видео","Открыть видео"){self.open("video_open")}
- if tool(ui,"audio","Аудио","Открыть дорожку"){self.open("audio_open")}
- ui.separator();
- if tool(ui,"undo","","Отменить действие в проекте   Ctrl+Z"){self.send("editor_undo",json!({}));}
- if tool(ui,"redo","","Повторить действие   Ctrl+Y"){self.send("editor_redo",json!({}));}
- ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
- if tool(ui,"save","Сохранить","Сохранить проект   Ctrl+S"){self.save()}
- ui.separator();
- if tool(ui,"mic","Whisper","Создать SRT из открытой аудиодорожки"){self.whisper=true;}
- if tool(ui,"sync",if self.connected{"MCP"}else{"Подключить"},"Обновить из редактора и получить опубликованные изменения агента"){
- self.send(if self.connected{"project_pull"}else{"connect"},json!({}));}
- });
- });
+        });
     }
     fn editor(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(6., 5.);
@@ -138,7 +141,7 @@ impl Studio {
                 let out = TextEdit::multiline(&mut self.text)
                     .id_salt(("cue", self.selected))
                     .desired_width(f32::INFINITY)
-                    .font(FontId::proportional(16.))
+                    .font(self.prefs.editor_font())
                     .margin(Margin::symmetric(9, 7))
                     .hint_text("Текст реплики или разметка ASS")
                     .min_size(vec2(ui.available_width(), h))
@@ -201,7 +204,7 @@ impl Studio {
             });
         });
     }
-    fn format_run(&mut self, left: &str, right: &str) {
+    pub(crate) fn format_run(&mut self, left: &str, right: &str) {
         let (a, b) = self.selection;
         let char_offset = |n| {
             self.text
@@ -239,15 +242,20 @@ impl Studio {
             self.time,
             &mut self.grid,
         ) {
-            Some(grid::Action::Select(i)) => self.select(i),
+            Some(grid::Action::Select(i)) => self.grid_select(ui, i),
+            Some(grid::Action::Menu(i, key)) => {
+                if i == self.selected || self.grid.marked.contains(&i) {
+                    self.dispatch(key, ui.ctx())
+                } else {
+                    self.fail("Сначала примените правку текущей реплики")
+                }
+            }
             Some(grid::Action::Add) => self.send(
                 "add",
-                json!({"text":"Новая реплика","start_ms":self.time,"end_ms":self.time+2000}),
+                json!({"text":"","start_ms":self.time,"end_ms":self.time+2000}),
             ),
             Some(grid::Action::Delete) => {
-                if !self.dirty && self.rows.len() > 1 {
-                    self.confirm = true;
-                }
+                self.route_action("edit/line/delete");
             }
             None => {}
         }
@@ -407,6 +415,8 @@ impl Studio {
         }
         if self.owned
             && !self.classic
+            && !self.dialog_open()
+            && !self.confirm
             && self.connected
             && !self.quitting
             && !self.locked
@@ -488,12 +498,19 @@ impl Studio {
     }
 }
 impl eframe::App for Studio {
+    #[cfg(feature = "smoke")]
+    fn raw_input_hook(&mut self, _: &Context, input: &mut RawInput) {
+        smoke::input(input);
+    }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive(ctx);
+        if !self.cjk_checked && self.dirty && cjk(&self.text) {
+            self.ensure_cjk(ctx);
+        }
         self.lifecycle(ctx);
         #[cfg(feature = "smoke")]
         self.smoke(ctx);
-        let enabled = !self.styles.is_open()
+        let enabled = !self.dialog_open()
             && self.search.is_none()
             && !self.classic
             && !self.locked
@@ -653,6 +670,11 @@ impl eframe::App for Studio {
                 self.preview(ui);
             });
         self.dialogs(ctx);
+        self.draw_dialogs(ctx);
+        self.draw_panel(ctx);
+        self.draw_spelling(ctx);
+        self.draw_preferences(ctx);
+        self.draw_media(ctx);
         self.action_search(ctx);
         if let Some(args) = self.styles.show(ctx, &self.doc) {
             self.send("style", args);

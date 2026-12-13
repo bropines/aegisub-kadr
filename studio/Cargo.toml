@@ -1,10 +1,12 @@
 [package]
 name = "kadr-studio"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 publish = false
 
 [dependencies]
+sha2 = "0.10"
+ttf-parser = "0.25.1"
 raw-window-handle = "0.6"
 eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
 serde_json = "1"
@@ -18,3 +20,6 @@ opt-level = 2
 
 [features]
 smoke = []
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58.0", features = ["Win32_Globalization", "Win32_System_Com"] }

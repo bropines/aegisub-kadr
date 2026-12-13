@@ -18,6 +18,12 @@ pub fn pick(kind: &str) -> Option<String> {
         },
     };
     let (caption,filter,ext) = match kind {
+        "keyframe/open" | "timecode/open" => ("Открыть файл тайминга","Тайминг\\0*.txt;*.log;*.timecodes;*.keyframes\\0Все файлы\\0*.*",None),
+        "attachment" => ("Добавить вложение","Шрифты и изображения\0*.ttf;*.ttc;*.otf;*.pfb;*.png;*.jpg;*.jpeg;*.bmp;*.gif",None),
+        "extract" => ("Сохранить вложение с расширением","Все файлы\0*.*",None),
+        "save_ssa" => ("Экспортировать SSA","SubStation Alpha\0*.ssa",Some("ssa")),
+        "save_txt" => ("Экспортировать TXT","Текст\0*.txt",Some("txt")),
+        "save_ttxt" => ("Экспортировать TTXT","MPEG-4 Timed Text\0*.ttxt",Some("ttxt")),
         "project_open" => ("Открыть субтитры","Субтитры UTF-8\0*.ass;*.ssa;*.srt;*.ttxt\0Advanced SubStation Alpha\0*.ass\0SubRip\0*.srt",None),
         "video_open" => ("Открыть видео","Видео\0*.mkv;*.mp4;*.avi;*.webm;*.mov;*.m4v;*.mpg;*.mpeg;*.wmv;*.ts;*.m2ts;*.flv;*.ogv\0Все файлы\0*.*",None),
         "audio_open" => ("Открыть аудиодорожку","Аудио и видео\0*.wav;*.flac;*.mp3;*.m4a;*.ogg;*.opus;*.aac;*.wma;*.ac3;*.mka;*.mkv;*.mp4;*.avi;*.webm;*.mov\0Все файлы\0*.*",None),
@@ -68,7 +74,7 @@ pub fn pick(kind: &str) -> Option<String> {
             | OFN_NOCHANGEDIR
             | OFN_EXPLORER
             | OFN_PATHMUSTEXIST
-            | if ext.is_some() {
+            | if ext.is_some() || kind == "extract" {
                 OFN_NOTESTFILECREATE
             } else {
                 OFN_FILEMUSTEXIST
@@ -79,7 +85,7 @@ pub fn pick(kind: &str) -> Option<String> {
         // All pointers refer to buffers owned by this stack frame. Both APIs
         // are synchronous and nMaxFile is measured in UTF-16 code units.
         let ok = unsafe {
-            if ext.is_some() {
+            if ext.is_some() || kind == "extract" {
                 GetSaveFileNameW(&mut dialog)
             } else {
                 GetOpenFileNameW(&mut dialog)

@@ -13,11 +13,17 @@ git -C source checkout --detach -q "$rev"
 test "$(git -C source rev-parse HEAD)" = "$rev"
 mkdir -p package/licenses
 
-# Verify both the model and its license before producing a distributable folder.
+# Keep speech detection usable offline, including its upstream license.
+vad=ggml-silero-v6.2.0.bin
+curl -fsSL --retry 3 "https://huggingface.co/ggml-org/whisper-vad/resolve/main/$vad" -o "package/$vad"
+curl -fsSL --retry 3 https://raw.githubusercontent.com/snakers4/silero-vad/v6.2/LICENSE -o package/licenses/Silero-VAD.txt
+# Verify both the models and their licenses before packaging.
 model=ggml-tiny-q5_1.bin
 curl -fsSL --retry 3 "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$model" -o "package/$model"
 curl -fsSL --retry 3 https://raw.githubusercontent.com/openai/whisper/86098128c0b4f24f0e2aa2994de830614b474227/LICENSE -o package/licenses/OpenAI-Whisper.txt
 sha256sum --check <<'HASHES'
+2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987  package/ggml-silero-v6.2.0.bin
+2e63e9a38b6e8fc0c7bc37ce174caca1862870856c6daf5697cfb785e925520b  package/licenses/Silero-VAD.txt
 818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7  package/ggml-tiny-q5_1.bin
 b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d  package/licenses/OpenAI-Whisper.txt
 HASHES
@@ -44,7 +50,7 @@ if grep -Ev '^(advapi32|kernel32|msvcrt)\.dll$' dependencies.txt; then
     echo 'Unexpected DLL dependency' >&2
     exit 1
 fi
-(cd package && sha256sum whisper-cli.exe "$model" > SHA256SUMS)
+(cd package && sha256sum whisper-cli.exe "$model" "$vad" > SHA256SUMS)
 mkdir -p "$dest"
 cp -r package/. "$dest/"
 (cd "$dest" && sha256sum --check SHA256SUMS)

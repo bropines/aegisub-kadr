@@ -251,6 +251,9 @@ impl Project {
                 self.status()
             }
             "project_publish" => self.publish()?,
+            "studio_script" | "studio_media" | "studio_resample" | "studio_attachment" if self.live && std::env::var_os("KADR_STUDIO_HWND").is_some() => {
+                return self.live_call(name, a)
+            }
             "audio_export" if self.live => return self.export_wav(a),
             "video_player" | "audio_waveform" | "video_timeline" | "audio_silence"
             | "font_list" | "project_select" | "subtitle_export" | "video_frames"

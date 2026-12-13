@@ -173,6 +173,22 @@ impl Client {
         let host = self.host;
         let mut call = |name: &str, args: Value| self.call(name, args, img);
         match op {
+            "media_read" => {
+                return call(a["name"].as_str().ok_or("Нет команды")?, a["args"].clone())
+            }
+            "export" => {
+                let v = call("subtitle_export", json!({"format":a["format"]}))?;
+                write_new(&a, v["text"].as_str().ok_or("Нет данных")?.as_bytes())?;
+                return Ok(a);
+            }
+            "extract" => {
+                let v = call("studio_attachment", a.clone())?;
+                let data = STANDARD
+                    .decode(v["data"].as_str().ok_or("Нет данных")?)
+                    .map_err(|e| e.to_string())?;
+                write_new(&a, &data)?;
+                return Ok(a);
+            }
             "player" => return call("video_player", a),
             "select" => {
                 call("project_select", json!({"ids":[a["id"]]}))?;
@@ -196,19 +212,51 @@ impl Client {
                         .as_nanos()
                 ));
                 call("audio_export", json!({"path":wav}))?;
-                let res = call(
-                    "whisper_transcribe",
-                    json!({"wav_path":wav,"model_path":a["model"],"output_path":a["path"],"language":a["language"]}),
-                );
+                let mut args = json!({"wav_path":wav,"model_path":a["model"],"output_path":a["path"],"language":a["language"]});
+                for key in [
+                    "vad",
+                    "vad_model_path",
+                    "vad_threshold",
+                    "vad_min_silence_duration_ms",
+                    "vad_min_speech_duration_ms",
+                    "translate",
+                ] {
+                    if !a[key].is_null() {
+                        args[key] = a[key].clone();
+                    }
+                }
+                let res = call("whisper_transcribe", args);
                 let _ = std::fs::remove_file(wav);
                 return res.map(|v| v["output_path"].clone());
             }
             _ => {}
         }
         let mut snapshot = match op {
-            "edit" | "add" | "delete" | "style" => {
+            "studio_script" => {
+                call("studio_script", a)?;
+                call("project_pull", json!({}))?
+            }
+            "studio_media" => {
+                call("studio_media", a)?;
+                call("project_pull", json!({}))?
+            }
+            "resample" => {
+                call("studio_resample", a)?;
+                call("project_pull", json!({}))?
+            }
+            "attachment" => {
+                call("studio_attachment", a)?;
+                call("project_pull", json!({}))?
+            }
+            "tool" if a["name"] == "project_select" => {
+                call("project_select", a["args"].clone())?;
+                call("project_pull", json!({}))?
+            }
+            "edit" | "add" | "delete" | "style" | "tool" | "batch" => {
                 let (tool, args) = match op {
                     "edit" => ("ass_edit", json!({"edits":[a]})),
+                    "batch" => ("ass_edit", a),
+                    "tool" => (a["name"].as_str().ok_or("Нет команды")?, a["args"].clone()),
                     "add" => ("ass_add", a),
                     "style" => ("ass_style", a),
                     _ => ("ass_delete", a),
@@ -243,6 +291,21 @@ impl Client {
         }
         doc["lines"] = Value::Array(rows);
         doc["snapshot"] = snapshot["snapshot"].take();
+        if op == "connect" {
+            if let Ok(v) = call("font_list", json!({})) {
+                doc["fonts"] = v["fonts"].clone();
+            }
+        }
+        if let Some(list) = doc["snapshot"]["actions"].as_array_mut() {
+            for (id, key, title) in [
+                (64001, "kadr/text", "Обработка текста…"),
+                (64002, "kadr/line", "Параметры реплики…"),
+                (64003, "kadr/qc", "Проверка качества…"),
+                (64004, "kadr/prefs", "Настройки Studio…"),
+            ] {
+                list.push(json!({"id":id,"key":key,"title":title,"help":title}));
+            }
+        }
         Ok(doc)
     }
 }
@@ -273,4 +336,16 @@ pub fn start(ctx: egui::Context, host: usize) -> (SyncSender<Job>, Receiver<Upda
         }
     });
     (tx, recv)
+}
+
+fn write_new(args: &Value, data: &[u8]) -> Result<(), String> {
+    let path = args["path"].as_str().ok_or("Нет пути")?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    f.write_all(data)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| e.to_string())
 }

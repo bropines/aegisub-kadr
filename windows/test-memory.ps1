@@ -3,7 +3,7 @@
 # Uses a temporary portable profile and a private bridge. No user files are opened.
 [CmdletBinding()]
 param(
-    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-0.6.0-windows-x64",
+    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-0.7.0-windows-x64",
     [string]$Media = "$PSScriptRoot\..\work\kadr-project\demo.mkv",
     [ValidateRange(4,1000)][int]$Cycles = 40,
     [ValidateRange(2,100)][int]$Warmup = 8,

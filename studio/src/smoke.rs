@@ -1,8 +1,22 @@
 use super::*;
+static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(90);
+pub fn input(input: &mut RawInput) {
+    let stage = STAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if matches!(stage, 30 | 31 | 34 | 35) {
+        let pos = pos2(129., 58.);
+        input.events.push(Event::PointerMoved(pos));
+        input.events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: stage == 30 || stage == 34,
+            modifiers: Default::default(),
+        });
+    }
+}
 impl Studio {
     pub fn smoke(&mut self, ctx: &Context) {
-        use std::sync::atomic::{AtomicU8, Ordering::*};
-        static STAGE: AtomicU8 = AtomicU8::new(90);
+        use std::sync::atomic::Ordering::*;
+
         let args: Vec<_> = std::env::args().collect();
         if args.len() != 4 {
             return;
@@ -12,7 +26,7 @@ impl Studio {
             return;
         }
         if self.error {
-            panic!("Studio: {}", self.status);
+            panic!("Stage {} Studio: {}", STAGE.load(Relaxed), self.status);
         }
         match STAGE.load(Relaxed) {
             90 => ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(990., 660.))),
@@ -105,7 +119,7 @@ impl Studio {
             }
             8 => {
                 if std::path::Path::new(&self.model).is_file() {
-                    self.send("transcribe",json!({"model":self.model,"language":"en","path":format!("{}.srt",args[3])}));
+                    self.send("transcribe",json!({"model":self.model,"language":"en","vad":true,"path":format!("{}.srt",args[3])}));
                 }
             }
             9 => {
@@ -113,7 +127,7 @@ impl Studio {
                 eprintln!("Studio commands: {}", list.len());
                 let id = list
                     .iter()
-                    .find(|a| a["key"] == "edit/line/duplicate")
+                    .find(|a| a["key"] == "subtitle/insert/after")
                     .unwrap()["id"]
                     .as_u64()
                     .unwrap();
@@ -155,6 +169,104 @@ impl Studio {
                     .iter()
                     .any(|a| a["Name"] == "StudioSmoke"));
                 self.send("editor_undo", json!({}));
+            }
+            16 => self.send(
+                "tool",
+                json!({"name":"project_select","args":{"ids":[1,2]}}),
+            ),
+            17 => {
+                assert_eq!(self.ids(), vec![1, 2]);
+                self.send(
+                    "batch",
+                    json!({"edits":[{"id":1,"actor":"Test"},{"id":2,"actor":"Test"}]}),
+                );
+            }
+            18 => {
+                assert_eq!(self.rows[1]["actor"], "Test");
+                self.send("editor_undo", json!({}));
+            }
+            19 => self.send(
+                "resample",
+                json!({"width":850,"height":480,"stretch":false}),
+            ),
+            20 => {
+                assert_eq!(self.doc["play_res_x"], 850);
+                self.send("editor_undo", json!({}));
+            }
+            21 => self.send("attachment", json!({"action":"add","path":args[3]})),
+            22 => {
+                let a = &self.doc["snapshot"]["attachments"][0];
+                assert_eq!(a["name"], "studio.jpg");
+                self.send("extract",json!({"action":"extract","path":format!("{}.copy.jpg",args[3]),"index":0,"size":a["size"],"name":a["name"]}));
+            }
+            23 => {
+                assert_eq!(
+                    std::fs::read(&args[3]).unwrap(),
+                    std::fs::read(format!("{}.copy.jpg", args[3])).unwrap()
+                );
+                self.send("editor_undo", json!({}));
+            }
+            24 => self.send(
+                "export",
+                json!({"format":"srt","path":format!("{}.export.srt",args[3])}),
+            ),
+            25 => {
+                assert!(!self.fonts.is_empty());
+                assert!(std::fs::read_to_string(format!("{}.export.srt", args[3]))
+                    .unwrap()
+                    .contains("Тест Studio"));
+                self.select(0);
+                self.status = "Проект синхронизирован".into();
+            }
+            26..=31 | 34 | 35 => {}
+            36 => {
+                self.status = "Проект синхронизирован".into();
+                self.whisper = true;
+            }
+            37..=39 => {}
+            40 | 32 => ctx.send_viewport_cmd(ViewportCommand::Screenshot(Default::default())),
+            41 | 33 => {
+                let Some(img) = ctx.input(|i| {
+                    i.events.iter().find_map(|e| {
+                        if let Event::Screenshot { image, .. } = e {
+                            Some(image.clone())
+                        } else {
+                            None
+                        }
+                    })
+                }) else {
+                    return;
+                };
+                let bytes = img
+                    .pixels
+                    .iter()
+                    .flat_map(|p| p.to_array())
+                    .collect::<Vec<_>>();
+                image::save_buffer(
+                    format!(
+                        "{}.{}.png",
+                        args[3],
+                        if self.whisper { "speech" } else { "menu" }
+                    ),
+                    &bytes,
+                    img.width() as u32,
+                    img.height() as u32,
+                    image::ColorType::Rgba8,
+                )
+                .unwrap();
+            }
+            42 => {
+                self.whisper = false;
+                assert!(self.route_action("subtitle/properties"));
+                assert!(self.tools.is_open());
+            }
+            43 => {
+                self.tools = Default::default();
+                self.send("studio_media",json!({"action":"dummy","width":640,"height":360,"fps":24,"seconds":20,"rgb":[62,62,69],"pattern":true}));
+            }
+            44 => {
+                assert_eq!(self.doc["snapshot"]["media"]["width"], 640);
+                assert_eq!(self.texture.as_ref().unwrap().size(), [640, 360]);
             }
             _ => {
                 if !self.quitting {

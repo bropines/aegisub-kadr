@@ -10,7 +10,7 @@ Copy-Item "$Bundle\Aegisub\*.dll","$Bundle\Aegisub\aegisub.exe" $profile
 Copy-Item "$Bundle\Aegisub\automation" $profile -Recurse
 Copy-Item "$PSScriptRoot\config.json" $profile
 Copy-Item "$Bundle\aegisub-kadr.exe","$Bundle\test-studio.exe" $root
-Copy-Item "$Bundle\whisper-cli.exe","$Bundle\ggml-tiny-q5_1.bin" $root
+Copy-Item "$Bundle\whisper-cli.exe","$Bundle\ggml-tiny-q5_1.bin","$Bundle\ggml-silero-v6.2.0.bin" $root
 $lines=Get-Content "$PSScriptRoot\..\tests\demo.ass" -Encoding utf8
 $lines[-1]='Dialogue: 0,0:00:00.00,0:00:01.40,Default,,0,0,0,,Над городом рассвет'
 $lines+='Dialogue: 0,0:00:01.40,0:00:02.00,Default,,0,0,0,,Пора в путь.'
@@ -27,7 +27,7 @@ try{
  $env:KADR_BRIDGE=$bridge
  $shot="$root\studio.jpg"
  $studio=Start-Process "$root\test-studio.exe" -WindowStyle Hidden -WorkingDirectory $root -ArgumentList ('"'+$root+'\утро.ass" "'+$root+'\утро.mkv" "'+$shot+'"') -PassThru -RedirectStandardError "$root\studio.log"
- if (!$studio.WaitForExit(45000)){throw 'Studio timeout'}
+ if (!$studio.WaitForExit(80000)){throw 'Studio timeout'}
  if ($studio.ExitCode -ne 0 -or !(Test-Path $shot) -or !(Test-Path "$shot.ass") -or !(Get-Content "$shot.ass" -Raw).Contains('Тест Studio')){throw "Failed with code $($studio.ExitCode)"}
  if (!(Get-Content "$shot.srt" -Raw).Contains("-->")) {throw "Missing Whisper SRT"}
  if (Get-Process -Name aegisub -ErrorAction SilentlyContinue | Where-Object Path -eq "$profile\aegisub.exe"){Start-Sleep -Seconds 2; if (Get-Process -Name aegisub -ErrorAction SilentlyContinue | Where-Object Path -eq "$profile\aegisub.exe"){throw "Aegisub stayed open"}}

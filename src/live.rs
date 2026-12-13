@@ -59,7 +59,7 @@ impl Project {
                 .as_millis() as u64
         };
         let deadline = now()
-            + if matches!(op, "video_open" | "audio_open" | "project_open") {
+            + if matches!(op, "video_open" | "audio_open" | "project_open" | "studio_script") {
                 300000
             } else {
                 15000

@@ -3,11 +3,17 @@ mod actions;
 mod backend;
 mod canvas;
 mod controls;
+mod dialogs;
 mod grid;
 mod host;
+mod media;
+mod panels;
 mod picker;
+mod preferences;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod speech;
+mod spelling;
 mod styles;
 mod timeline;
 mod workspace;
@@ -69,6 +75,7 @@ fn leaf(s: &str) -> &str {
 fn theme(ctx: &Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = Visuals::dark();
+    style.animation_time = 0.0;
     let v = &mut style.visuals;
     v.override_text_color = Some(WHITE);
     v.panel_fill = BG;
@@ -89,6 +96,11 @@ fn theme(ctx: &Context) {
         .insert(TextStyle::Body, FontId::proportional(14.));
     ctx.set_style(style);
 }
+fn cjk(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| matches!(c as u32,0x3000..=0x30ff|0x3400..=0x9fff|0xac00..=0xd7af))
+}
 struct Studio {
     tx: SyncSender<Job>,
     rx: Receiver<Update>,
@@ -98,8 +110,14 @@ struct Studio {
     doc: Value,
     rows: Vec<Value>,
     host: host::Host,
+    tools: dialogs::Dialogs,
+    panel: panels::Panel,
+    media: media::Media,
+    fonts: Vec<String>,
     classic: bool,
     styles: styles::StyleEditor,
+    prefs: preferences::Preferences,
+    cjk_checked: bool,
     search: Option<String>,
     quitting: bool,
     owned: bool,
@@ -136,6 +154,8 @@ struct Studio {
     canvas: canvas::CanvasState,
     timeline: timeline::TimelineState,
     whisper: bool,
+    speech: speech::Speech,
+    spelling: spelling::Spelling,
     model: String,
     language: String,
 }
@@ -153,8 +173,14 @@ impl Studio {
             doc: Value::Null,
             rows: vec![],
             host,
+            tools: Default::default(),
+            panel: Default::default(),
+            media: Default::default(),
+            fonts: vec![],
             classic: false,
             styles: Default::default(),
+            prefs: Default::default(),
+            cjk_checked: false,
             search: None,
             quitting: false,
             owned: false,
@@ -191,6 +217,8 @@ impl Studio {
             canvas: Default::default(),
             timeline: Default::default(),
             whisper: false,
+            speech: Default::default(),
+            spelling: Default::default(),
             model: backend::home()
                 .join("ggml-tiny-q5_1.bin")
                 .to_string_lossy()
@@ -199,6 +227,27 @@ impl Studio {
         };
         app.send("connect", json!({}));
         app
+    }
+    fn ensure_cjk(&mut self, ctx: &Context) {
+        self.cjk_checked = true;
+        let Some(win) = std::env::var_os("WINDIR") else {
+            return;
+        };
+        let folder = std::path::PathBuf::from(win).join("Fonts");
+        for name in ["YuGothM.ttc", "meiryo.ttc", "msgothic.ttc", "simsun.ttc"] {
+            if let Ok(bytes) = std::fs::read(folder.join(name)) {
+                let mut fonts = FontDefinitions::default();
+                fonts.font_data.insert(
+                    "cjk".into(),
+                    std::sync::Arc::new(FontData::from_owned(bytes)),
+                );
+                for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                    fonts.families.entry(family).or_default().push("cjk".into());
+                }
+                ctx.set_fonts(fonts);
+                break;
+            }
+        }
     }
     fn file(&self, k: &str) -> &str {
         self.doc["snapshot"][k].as_str().unwrap_or("")
@@ -279,6 +328,8 @@ impl Studio {
         if let Some(line) = self.rows.get(i) {
             let start = line["start_ms"].as_i64().unwrap_or(0);
             let t = start + ((line["end_ms"].as_i64().unwrap_or(start) - start) / 2).clamp(0, 80);
+            self.grid.marked.clear();
+            self.doc["snapshot"]["selection"] = json!([i + 1]);
             self.selected = i;
             self.time = t;
             self.reload();
@@ -333,6 +384,7 @@ impl Studio {
                 }
             }
             match op {
+                "media_read" => self.media.report = v,
                 "player" | "select" => {
                     if v.is_object() {
                         self.time = v["time_ms"].as_i64().unwrap_or(0);
@@ -369,7 +421,7 @@ impl Studio {
                     self.wave_retry =
                         (v["complete"] == false).then(|| Instant::now() + Duration::from_secs(3));
                 }
-                "transcribe" | "audio_export" => {
+                "transcribe" | "audio_export" | "export" | "extract" => {
                     self.status = format!(
                         "Сохранено   {}",
                         v.as_str().or(v["path"].as_str()).unwrap_or("")
@@ -389,7 +441,19 @@ impl Studio {
                                 | "project_pull"
                                 | "project_close"
                         );
-                    if reset {
+                    if let Some(fonts) = v["fonts"].take().as_array() {
+                        self.fonts = fonts
+                            .iter()
+                            .filter_map(|s| s.as_str().map(str::to_owned))
+                            .collect();
+                        self.fonts.sort_unstable();
+                    }
+                    if reset
+                        || op == "tool"
+                        || op == "delete"
+                        || op == "editor_undo"
+                        || op == "editor_redo"
+                    {
                         self.selected = v["snapshot"]["active"]
                             .as_u64()
                             .unwrap_or(1)
@@ -407,7 +471,29 @@ impl Studio {
                     }
                     self.selected = self.selected.min(self.rows.len().saturating_sub(1));
                     self.time = v["snapshot"]["time_ms"].as_i64().unwrap_or(self.time);
+                    if !self.cjk_checked
+                        && self
+                            .rows
+                            .iter()
+                            .any(|r| cjk(r["text"].as_str().unwrap_or("")))
+                    {
+                        self.ensure_cjk(ctx);
+                    }
                     self.doc = v;
+                    self.grid.marked = self.doc["snapshot"]["selection"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|i| i.as_u64()?.checked_sub(1).map(|n| n as usize))
+                        .filter(|&i| i < self.rows.len())
+                        .collect();
+                    if !self.grid.marked.contains(&self.selected) {
+                        self.grid.marked.clear();
+                    }
+                    if op == "add" {
+                        self.doc["snapshot"]["selection"] = json!([self.selected + 1]);
+                        self.send("select", json!({"id":self.selected+1}));
+                    }
                     self.connected = true;
                     if op == "connect" {
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -492,6 +578,7 @@ impl Studio {
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
+                    ui.label(format!("Выбрано строк: {}", self.ids().len()));
                     ui.label(short(&self.text, 48));
                     ui.horizontal(|ui| {
                         if button(ui, "Отмена") {
@@ -499,7 +586,7 @@ impl Studio {
                         }
                         if button(ui, "Удалить") {
                             self.confirm = false;
-                            self.send("delete", json!({"ids":[self.selected+1]}));
+                            self.send("delete", json!({"ids":self.ids()}));
                         }
                     });
                 });
@@ -521,23 +608,7 @@ impl Studio {
                     });
                 });
         }
-        if self.whisper {
-            let mut open = true;
-            let mut done = false;
-            Window::new("Whisper  /  Распознавание речи").open(&mut open).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(ctx,|ui|{
- ui.set_width(410.);
- ui.label(label("АУДИОДОРОЖКА"));ui.label(short(leaf(self.file("audio")),50));
- ui.separator();
- ui.label(label("ЛОКАЛЬНАЯ МОДЕЛЬ"));
- ui.horizontal(|ui|{ui.label(short(leaf(&self.model),30));if button(ui,"Выбрать…"){if let Some(p)=picker::pick("model"){self.model=p;}}});
- ui.horizontal(|ui|{ui.label("Язык");for (id,name) in [("auto","Авто"),("ru","RU"),("en","EN"),("ja","JA"),("zh","ZH")]{ui.selectable_value(&mut self.language,id.to_string(),name);}});
- ui.label(label("Создаёт отдельный SRT из открытой дорожки. Дождитесь завершения операции. Для длинной записи потребуется время."));
- if self.file("audio").is_empty(){ui.label("Сначала подключите аудио.");}
- else if !std::path::Path::new(&self.model).is_file(){ui.label("Выберите модель ggml в формате .bin");}
- else if primary(ui,"Распознать и сохранить SRT…"){if let Some(path)=picker::pick("save_srt"){self.send("transcribe",json!({"model":self.model,"language":self.language,"path":path}));done=true;}}
- });
-            self.whisper = open && !done;
-        }
+        self.draw_speech(ctx);
     }
 }
 fn main() -> eframe::Result {

@@ -3,7 +3,7 @@
 # WinForms stands in for Studio. Only the test processes use this portable profile.
 [CmdletBinding()]
 param(
-    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.6.0-windows-x64",
+    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.7.0-windows-x64",
     [string]$EditorExe="$Bundle\Aegisub\aegisub.exe",
     [string]$Media="$PSScriptRoot\..\work\kadr-project\studio.mkv",
     [string]$ServerExe="$Bundle\aegisub-kadr.exe",

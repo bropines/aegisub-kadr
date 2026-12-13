@@ -8,6 +8,8 @@ use serde_json::{json, Value};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 
+mod visual;
+
 const ACCENT: Color32 = Color32::from_rgb(0x9e, 0xb4, 0xff);
 const INK: Color32 = Color32::from_rgb(25, 26, 30);
 
@@ -15,6 +17,7 @@ const INK: Color32 = Color32::from_rgb(25, 26, 30);
 pub struct CanvasState {
     // Deliberately no texture, decoded frame, document copy or glyph cache here.
     drag: Option<Drag>,
+    visual: visual::Tools,
     // Zoom is expressed in physical display pixels per source pixel. 0 = Fit.
     source: Vec2,
     zoom: f32,
@@ -43,6 +46,7 @@ impl CanvasState {
         self.zoom = 0.;
         self.offset = Vec2::ZERO;
         self.drag = None;
+        self.visual.cancel();
         self.panning = false;
     }
 }
@@ -99,7 +103,7 @@ impl Viewport {
         );
     }
 
-    fn interact(self, ui: &egui::Ui, state: &mut CanvasState, toolbar: Rect) {
+    fn interact(self, ui: &egui::Ui, state: &mut CanvasState, toolbar: Rect, palette: Rect) {
         let (pointer, middle, pressed, delta, wheel, reset, enabled) = ui.input(|i| {
             (
                 i.pointer.hover_pos(),
@@ -115,13 +119,14 @@ impl Viewport {
             state.panning = false;
             return;
         }
-        let hover =
-            pointer.filter(|&pt| ui.rect_contains_pointer(self.outer) && !toolbar.contains(pt));
+        let hover = pointer.filter(|&pt| {
+            ui.rect_contains_pointer(self.outer) && !toolbar.contains(pt) && !palette.contains(pt)
+        });
         if hover.is_some() && reset {
             state.fit();
             return;
         }
-        if state.drag.is_some() {
+        if state.drag.is_some() || state.visual.busy() {
             return;
         }
         if let Some(pt) = hover.filter(|_| wheel != 0. && !middle) {
@@ -820,7 +825,13 @@ pub fn show(
     } else {
         Rect::NOTHING
     };
-    view.interact(ui, state, bar);
+    let editable = active && ui.is_enabled() && line["id"].as_u64().is_some_and(|id| id > 0);
+    let palette = if editable {
+        visual::palette(outer)
+    } else {
+        Rect::NOTHING
+    };
+    view.interact(ui, state, bar, palette);
     let frame = view.frame(state);
     p.image(
         texture.id(),
@@ -828,12 +839,22 @@ pub fn show(
         Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
         Color32::WHITE,
     );
-    let edit = if active && !state.panning && ui.is_enabled() {
-        overlay(ui, &area, frame, line, res, state, bar)
+    let edit = if editable && !state.panning && palette.is_positive() && !state.visual.basic() {
+        state.drag = None;
+        state
+            .visual
+            .overlay(ui, &area, frame, line, res, [bar, palette])
+    } else if editable && !state.panning {
+        state.visual.cancel();
+        overlay(ui, &area, frame, line, res, state, [bar, palette])
     } else {
         state.drag = None;
         None
     };
+    if !editable || state.panning {
+        state.visual.cancel();
+    }
+    state.visual.paint(ui, &p, area.id, palette);
     view.tools(ui, &p, area.id, state, bar);
     edit
 }
@@ -845,7 +866,7 @@ fn overlay(
     line: &Value,
     res: [f32; 2],
     state: &mut CanvasState,
-    toolbar: Rect,
+    toolbar: [Rect; 2],
 ) -> Option<Value> {
     let prev = state.drag.take();
     if line["comment"] == true || frame.size().min_elem() < 30. {
@@ -867,8 +888,8 @@ fn overlay(
             badge(
                 &p,
                 visible,
-                Rect::NOTHING,
-                "Сложная разметка  ·  Правка в ASS",
+                toolbar[1],
+                "Выберите инструмент или измените теги ASS",
             );
         }
         return None;
@@ -916,7 +937,9 @@ fn overlay(
     });
     let mut dragging = prev.filter(|d| d.key == key && d.frame == frame);
     if response.drag_started_by(PointerButton::Primary) {
-        if let Some(origin) = press.filter(|pt| target.contains(*pt) && !toolbar.contains(*pt)) {
+        if let Some(origin) =
+            press.filter(|pt| target.contains(*pt) && !toolbar.iter().any(|r| r.contains(*pt)))
+        {
             dragging = Some(Drag {
                 key,
                 frame,
@@ -932,7 +955,7 @@ fn overlay(
     let hover = drag.map(|(d, _)| d.handle).or_else(|| {
         response
             .hover_pos()
-            .filter(|pos| !toolbar.contains(*pos))
+            .filter(|pos| !toolbar.iter().any(|r| r.contains(*pos)))
             .map(|pos| hit(original, pos))
     });
     if let Some(handle) = hover {
@@ -984,7 +1007,7 @@ fn overlay(
         badge(
             &p,
             visible,
-            bounds,
+            bounds.union(toolbar[1]),
             "Shift  ·  Пропорции     Alt  ·  Без привязки",
         );
     }

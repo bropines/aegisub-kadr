@@ -1,7 +1,9 @@
 #include "ass_attachment.h"
+#include "resolution_resampler.h"
 #include "subtitle_format.h"
 #include <cstdio>
 #include <ctime>
+#include <libaegisub/ass/uuencode.h>
 #include <libaegisub/audio/provider.h>
 #include <libaegisub/exception.h>
 #include <libaegisub/path.h>
@@ -22,9 +24,11 @@
 #include "subs_controller.h"
 #include "video_controller.h"
 #include "video_frame.h"
+#include "video_provider_dummy.h"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <libaegisub/color.h>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <wx/base64.h>
@@ -39,6 +43,11 @@
 #include <cstring>
 using Json = nlohmann::json;
 #include "studio_host.h"
+#ifdef _WIN32
+#include "auto4_base.h"
+#include "options.h"
+#include <wx/filedlg.h>
+#endif
 bool KadrHosted() {
 #ifdef _WIN32
   return studioOwner() != nullptr;
@@ -148,14 +157,13 @@ struct Bridge final : wxTimer {
   agi::signal::Connection onCommit;
   steady_clock::time_point activeUntil{};
   Bridge(agi::Context *c, fs::path dir)
-      : c(c), dir(dir), onCommit(c->ass->AddCommitListener(
-                            [this] {
-                              playerNeedsCheck = true;
+      : c(c), dir(dir), onCommit(c->ass->AddCommitListener([this] {
+          playerNeedsCheck = true;
 #ifdef _WIN32
-                              if (!busy && host.owner)
-                                SetPropW(host.owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
+          if (!busy && host.owner)
+            SetPropW(host.owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
 #endif
-                            })) {
+        })) {
     if (!wxImage::FindHandler(wxBITMAP_TYPE_JPEG))
       wxImage::AddHandler(new wxJPEGHandler);
 #ifdef _WIN32
@@ -233,7 +241,41 @@ struct Bridge final : wxTimer {
       meta["time_ms"] =
           c->videoController->TimeAtFrame(c->videoController->GetFrameN());
 #ifdef _WIN32
-    host.describe(c, meta, q.value("studio", uint64_t(0)) == reinterpret_cast<uintptr_t>(host.owner));
+    bool studio = host.owner && q.value("studio", uint64_t(0)) ==
+                                    reinterpret_cast<uintptr_t>(host.owner);
+    host.describe(c, meta, studio);
+    if (studio) {
+      auto &scripts = meta["scripts"] = Json::array();
+      auto collect = [&](Automation4::ScriptManager *manager, bool global) {
+        if (!manager)
+          return;
+        for (auto &script : manager->GetScripts()) {
+          scripts.push_back({{"name", script->GetName()},
+                             {"description", script->GetDescription()},
+                             {"author", script->GetAuthor()},
+                             {"version", script->GetVersion()},
+                             {"file", script->GetPrettyFilename().string()},
+                             {"loaded", script->GetLoadedState()},
+                             { "global",
+                               global }});
+        }
+      };
+      collect(c->local_scripts.get(), false);
+      collect(config::global_scripts, true);
+      auto &entries = meta["attachments"] = Json::array();
+      for (auto &item : c->ass->Attachments)
+        entries.push_back({{"name", item.GetFileName()},
+                           {"size", item.GetSize()},
+                           { "font",
+                             item.Group() == AssEntryGroup::FONT }});
+      if (auto provider = c->project->VideoProvider())
+        meta["media"] = {{"width", provider->GetWidth()},
+                         {"height", provider->GetHeight()},
+                         {"frames", provider->GetFrameCount()},
+                         {"decoder", provider->GetDecoderName()},
+                         { "keys",
+                           c->project->Keyframes().size() }};
+    }
 #endif
     return {{"snapshot", meta}, {"doc", source}};
   }
@@ -334,6 +376,149 @@ struct Bridge final : wxTimer {
             "Project changed. Pull again.");
       playerNeedsCheck = false;
     }
+#ifdef _WIN32
+    if (op == "studio_script") {
+      check(host.owner && q.value("studio", uint64_t(0)) ==
+                              reinterpret_cast<uintptr_t>(host.owner),
+            "Studio only");
+      auto local = c->local_scripts.get();
+      auto global = config::global_scripts;
+      check(local && global, "Automation unavailable");
+      auto action = a.at("action").get<std::string>();
+      if (action == "add") {
+        // Only accept the user's file choice. Never load code from an RPC path.
+        wxFileDialog dialog(
+            c->parent, wxString::FromUTF8("Выберите доверенный скрипт"), "", "",
+            wxString::FromUTF8(Automation4::ScriptFactory::GetWildcardStr()),
+            wxFD_OPEN | wxFD_FILE_MUST_EXIST);
+        if (dialog.ShowModal() == wxID_OK) {
+          agi::fs::path file(dialog.GetPath().wx_str());
+          auto duplicate = [&](Automation4::ScriptManager *mgr) {
+            for (auto &s : mgr->GetScripts())
+              if (s->GetFilename() == file)
+                return true;
+            return false;
+          };
+          check(!duplicate(local) && !duplicate(global),
+                "Script already loaded");
+          auto script = Automation4::ScriptFactory::CreateFromFile(file, true);
+          check(bool(script), "Unsupported script type");
+          local->Add(std::move(script));
+        }
+      } else {
+        bool automatic = a.at("global").get<bool>();
+        Automation4::ScriptManager *mgr = automatic ? global : local;
+        auto script = mgr->GetScripts().at(a.at("index").get<size_t>()).get();
+        check(script->GetPrettyFilename().string() ==
+                  a.at("file").get<std::string>(),
+              "Script list changed");
+        if (action == "reload")
+          mgr->Reload(script);
+        else if (action == "remove" && !automatic)
+          local->Remove(script);
+        else
+          throw std::runtime_error("Invalid action");
+      }
+      return {{ "ok", true }};
+    }
+    if (op == "studio_media") {
+      check(host.owner && q.value("studio", uint64_t(0)) ==
+                              reinterpret_cast<uintptr_t>(host.owner),
+            "Studio only");
+      auto action = a.at("action").get<std::string>();
+      auto &project = *c->project;
+      if (action == "dummy") {
+        int width = a.at("width").get<int>(),
+            height = a.at("height").get<int>();
+        int fps = a.at("fps").get<int>(), seconds = a.at("seconds").get<int>();
+        auto rgb = a.at("rgb").get<std::vector<unsigned>>();
+        check(width >= 16 && width <= 4096 && height >= 16 && height <= 4096 &&
+                  fps >= 1 && fps <= 120 && seconds > 0 && seconds <= 7200 &&
+                  rgb.size() == 3 &&
+                  *std::max_element(rgb.begin(), rgb.end()) < 256,
+              "Unsupported placeholder settings");
+        auto path = DummyVideoProvider::MakeFilename(
+            std::to_string(fps), fps * seconds, width, height,
+            agi::Color(rgb[0], rgb[1], rgb[2]), a.value("pattern", false));
+        project.LoadVideo(path);
+        check(project.VideoProvider() && project.VideoName().string() == path,
+              "Placeholder creation cancelled");
+      } else {
+        auto path = fs::u8path(a.at("path").get<std::string>());
+        check(path.is_absolute() && fs::is_regular_file(path),
+              "Choose a local file");
+        if (action == "timecode/open")
+          project.LoadTimecodes(agi::fs::path(path.wstring()));
+        else if (action == "keyframe/open")
+          project.LoadKeyframes(agi::fs::path(path.wstring()));
+        else
+          throw std::runtime_error("Unknown media operation");
+      }
+      return {{ "ok", true }};
+    }
+    if (op == "studio_resample") {
+      check(host.owner && q.value("studio", uint64_t(0)) ==
+                              reinterpret_cast<uintptr_t>(host.owner),
+            "Studio only");
+      ResampleSettings settings;
+      c->ass->GetResolution(settings.source_x, settings.source_y);
+      settings.dest_x = a.at("width").get<int>();
+      settings.dest_y = a.at("height").get<int>();
+      check(settings.source_x > 0 && settings.source_y > 0 &&
+                settings.dest_x > 0 && settings.dest_y > 0 &&
+                settings.dest_x <= 32768 && settings.dest_y <= 32768,
+            "Unsupported resolution");
+      settings.ar_mode = a.value("stretch", false) ? ResampleARMode::Stretch
+                                                   : ResampleARMode::AddBorder;
+      ResampleResolution(c->ass.get(), settings);
+      return {{ "ok", true }};
+    }
+    if (op == "studio_attachment") {
+      check(host.owner && q.value("studio", uint64_t(0)) ==
+                              reinterpret_cast<uintptr_t>(host.owner),
+            "Studio only");
+      auto action = a.at("action").get<std::string>();
+      auto &entries = c->ass->Attachments;
+      if (action == "add") {
+        auto path = fs::u8path(a.at("path").get<std::string>());
+        check(path.is_absolute() && fs::is_regular_file(path) &&
+                  fs::file_size(path) &&
+                  fs::file_size(path) <= 16 * 1024 * 1024,
+              "Select a nonempty file up to 16 MiB");
+        auto ext = path.extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return std::tolower(ch); });
+        bool font =
+            ext == ".ttf" || ext == ".otf" || ext == ".ttc" || ext == ".pfb";
+        check(font || ext == ".png" || ext == ".jpg" || ext == ".jpeg" ||
+                  ext == ".bmp" || ext == ".gif",
+              "Unsupported attachment");
+        entries.emplace_back(agi::fs::path(path.wstring()),
+                             font ? AssEntryGroup::FONT
+                                  : AssEntryGroup::GRAPHIC);
+      } else {
+        auto index = a.at("index").get<size_t>();
+        auto &item = entries.at(index);
+        check(item.GetFileName() == a.at("name").get<std::string>() &&
+                  item.GetSize() == a.at("size").get<size_t>(),
+              "Attachments changed. Refresh first.");
+        if (action == "extract") {
+          auto const &data = item.GetEntryData();
+          auto split = data.find('\n');
+          check(split != std::string::npos && data.size() <= 24 * 1024 * 1024,
+                "Invalid or oversized attachment");
+          auto bytes = agi::ass::UUDecode(std::span(data).subspan(split + 1));
+          return {
+              { "data",
+                wxBase64Encode(bytes.data(), bytes.size()).ToStdString() }};
+        }
+        check(action == "remove", "Unsupported operation");
+        entries.erase(entries.begin() + index);
+      }
+      c->ass->Commit("Studio attachment", AssFile::COMMIT_ATTACHMENT);
+      return {{ "ok", true }};
+    }
+#endif
     if (op == "editor_undo" || op == "editor_redo") {
       auto &subs = *c->subsController;
       if (op == "editor_undo") {

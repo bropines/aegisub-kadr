@@ -2,6 +2,12 @@
 
 Инструмент MCP whisper_transcribe вызывает локальный [whisper-cli](https://github.com/ggml-org/whisper.cpp/tree/c331e9ca30b539cb5104150cabd654b6d6cd011c/examples/cli). Он принимает файл WAV и возвращает текст SRT. Открытый проект не меняется. Сервер не скачивает модели и не загружает аудио в сеть. Расшифровку получает клиент MCP, поэтому учитывайте его настройки обработки данных.
 
+## Модели в Studio
+
+Нажмите Whisper и выберите «Скачать» рядом с нужной моделью. Можно заранее загрузить несколько моделей. Загрузка идёт в фоне через системный curl.exe, её можно отменить. Studio проверяет размер и SHA-256 и только затем добавляет модель в %LOCALAPPDATA%/Kadr/models. Настройки выбора хранятся в %LOCALAPPDATA%/Kadr/speech.json. Для своей модели нажмите «Свой файл…».
+
+Tiny Q5 и Silero VAD 6.2.0 входят в комплект Windows. Base, Small, Medium, Large v3 и Turbo v3 загружаются по выбору пользователя. Для перевода речи на английский выберите мультиязычную модель с поддержкой перевода. Turbo в Studio используется для транскрипции. Сборка whisper.cpp работает на CPU.
+
 ## Установка
 
 1. В полном комплекте Windows рядом с aegisub-kadr.exe находятся whisper-cli.exe и ggml-tiny-q5_1.bin. Для других сборок установите whisper-cli для своей ОС. Запустите сервер с --live. Для распознавания уже готового WAV редактор можно не открывать. Сервер ищет программу сначала по абсолютному пути из переменной окружения KADR_WHISPER_CLI, затем рядом со своим бинарником, затем в абсолютных каталогах PATH. На Windows нужна программа с расширением .exe. Изменения окружения вступят в силу после перезапуска сервера.
@@ -11,6 +17,39 @@
 ~~~powershell
 ffmpeg -n -i C:\Video\demo.mkv -map 0:a:0 -ar 16000 -ac 1 -c:a pcm_s16le C:\Video\demo.wav
 ~~~
+
+## Выбор модели и Silero VAD
+
+Передайте имя установленной модели в поле `model` без префикса ggml- и расширения .bin. Например, small выбирает ggml-small.bin. Если нужен конкретный файл, вместо model укажите model_path. Без обоих полей сервер использует tiny-q5_1. Поиск идёт в следующем порядке.
+
+1. Каталог исполняемого файла сервера.
+2. Его подкаталог models.
+3. Каталог моделей Studio %LOCALAPPDATA%\Kadr\models на Windows или $XDG_DATA_HOME/Kadr/models на Linux. Если XDG_DATA_HOME не задан, используется ~/.local/share/Kadr/models.
+
+Чтобы пропускать паузы перед распознаванием, включите vad. Для этого нужна отдельная [модель Silero 6.2.0 в формате whisper.cpp](https://huggingface.co/ggml-org/whisper-vad/blob/main/ggml-silero-v6.2.0.bin). В сборке 0.7.0 модель уже лежит рядом с EXE. Для ручной установки поместите ggml-silero-v6.2.0.bin в один из каталогов выше либо передайте абсолютный путь в vad_model_path. SHA-256 файла равна 2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987. Если файл не найден, сервер вернёт ошибку. Для обычной расшифровки без VAD Silero не требуется.
+
+~~~json
+{
+  "wav_path": "C:\\Video\\demo.wav",
+  "model": "tiny-q5_1",
+  "language": "ru",
+  "vad": true,
+  "vad_threshold": 0.45,
+  "vad_min_silence_duration_ms": 150
+}
+~~~
+
+| Параметр | Действие |
+| --- | --- |
+| vad | Включить Silero. По умолчанию false, остальные параметры vad_* применяются только при true |
+| vad_threshold | Порог вероятности речи от 0 до 1. По умолчанию 0.5. Уменьшите при пропуске тихих реплик |
+| vad_min_speech_duration_ms | Минимальная длительность речи, 0–60000 мс. По умолчанию 250 |
+| vad_min_silence_duration_ms | Пауза для разделения фрагментов, 0–60000 мс. По умолчанию 100 |
+| vad_max_speech_duration_s | Делить фрагменты длиннее указанного числа секунд, 1–7200. По умолчанию без ограничения |
+| vad_speech_pad_ms | Запас по краям речи, 0–5000 мс. По умолчанию 30 |
+| vad_samples_overlap | Перекрытие фрагментов, 0–5 секунд. По умолчанию 0.1 |
+
+Значения по умолчанию соответствуют комплектному whisper-cli. В ответе vad указывает режим обработки, vad_model_path содержит путь к Silero либо null. При отсутствии речи возможен пустой srt. Не импортируйте пустую расшифровку поверх проекта.
 
 ## Вызов
 
@@ -45,7 +84,13 @@ ffmpeg -n -i C:\Video\demo.mkv -map 0:a:0 -ar 16000 -ac 1 -c:a pcm_s16le C:\Vide
 Интеграционный тест использует запись samples/jfk.wav из репозитория whisper.cpp. Задайте KADR_TEST_WAV и KADR_TEST_MODEL абсолютными путями и выполните
 
 ~~~bash
-cargo test whisper::tests::real_transcription -- --ignored
+cargo test whisper::tests::real_transcription -- --ignored --exact
+~~~
+
+Для второго теста задайте также KADR_TEST_VAD абсолютным путём к ggml-silero-v6.2.0.bin и выполните
+
+~~~bash
+cargo test whisper::tests::real_transcription_vad -- --ignored --exact
 ~~~
 
 ## Сборка дополнения из WSL

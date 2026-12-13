@@ -22,11 +22,20 @@ type Res<T> = Result<T, String>;
 pub fn tool() -> Value {
     json!({
         "name":"whisper_transcribe",
-        "description":"Transcribe a local WAV with whisper.cpp (offline). Supply an absolute path to a PCM16 WAV (16 kHz, mono/stereo, max two hours). Optional model_path overrides ggml-tiny-q5_1.bin next to the server. Use trusted models only. Returns SRT text without changing the open document. Optional output_path creates a new .srt, never overwrites. translate produces English only. Import separately with subtitle_import if requested.",
+        "description":"Transcribe a local WAV with whisper.cpp (offline). Supply an absolute path to a PCM16 WAV (16 kHz, mono/stereo, max two hours). Choose an installed model by name or absolute model_path. Set vad=true to filter silence with a local Silero model. Use trusted models only. Returns SRT text without changing the open document. Optional output_path creates a new .srt, never overwrites. translate produces English only. Import separately with subtitle_import if requested.",
         "inputSchema":{"type":"object","additionalProperties":false,
           "properties":{
             "wav_path":{"type":"string","minLength":1},
-            "model_path":{"type":"string","minLength":1,"description":"Absolute path to a trusted GGML .bin model. Omit to use bundled ggml-tiny-q5_1.bin."},
+            "model":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$","description":"Local model ID, e.g. tiny-q5_1 (default), base, small, large-v3-turbo-q5_0. Searches ggml-{id}.bin next to the server, in models/ and in the Kadr user models directory. Omit when using model_path."},
+            "model_path":{"type":"string","minLength":1,"description":"Absolute path to a trusted Whisper GGML .bin model. Mutually exclusive with model."},
+            "vad":{"type":"boolean","default":false,"description":"Enable local Silero voice activity detection. Requires ggml-silero-v6.2.0.bin or vad_model_path."},
+            "vad_model_path":{"type":"string","minLength":1,"description":"Absolute path to a trusted Silero GGML .bin for whisper.cpp. Only used when vad=true."},
+            "vad_threshold":{"type":"number","minimum":0,"maximum":1,"default":0.5},
+            "vad_min_speech_duration_ms":{"type":"integer","minimum":0,"maximum":60000,"default":250},
+            "vad_min_silence_duration_ms":{"type":"integer","minimum":0,"maximum":60000,"default":100},
+            "vad_max_speech_duration_s":{"type":"number","minimum":1,"maximum":7200,"description":"Auto-split longer speech. Unlimited by default."},
+            "vad_speech_pad_ms":{"type":"integer","minimum":0,"maximum":5000,"default":30},
+            "vad_samples_overlap":{"type":"number","minimum":0,"maximum":5,"default":0.1,"description":"Overlap between detected segments in seconds."},
             "language":{"type":"string","pattern":"^(auto|[a-zA-Z]{2,3})$","default":"auto"},
             "translate":{"type":"boolean","default":false},
             "threads":{"type":"integer","minimum":1,"maximum":32},
@@ -67,15 +76,104 @@ fn input(path: &Path, max: u64) -> Res<File> {
     }
     File::open(path).map_err(|e| e.to_string())
 }
-fn check_model(path: &Path) -> Res<()> {
-    let mut file = input(path, 4 * 1024 * 1024 * 1024)?;
-    let mut header = [0; 4];
-    file.read_exact(&mut header)
-        .map_err(|e| format!("Invalid model: {e}"))?;
-    if &header != b"lmgg" {
-        return Err("Expected a whisper.cpp GGML .bin model".into());
+const SILERO_HEADER: &[u8] = b"lmgg\x0a\0\0\0silero-16k";
+
+fn check_model(path: &Path, vad: bool) -> Res<()> {
+    let mut header = [0; 18];
+    input(path, 4 * 1024 * 1024 * 1024)?
+        .read_exact(&mut header)
+        .map_err(|e| format!("Invalid GGML model {}: {e}", path.display()))?;
+    if vad && header != SILERO_HEADER {
+        return Err("Expected a whisper.cpp Silero GGML model for vad_model_path".into());
+    }
+    if !vad && (!header.starts_with(b"lmgg") || header == SILERO_HEADER) {
+        return Err("Expected a Whisper GGML .bin model for speech recognition".into());
     }
     Ok(())
+}
+
+fn model_dirs() -> Res<Vec<PathBuf>> {
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().ok_or("Missing executable directory")?;
+    let mut dirs = vec![dir.to_owned(), dir.join("models")];
+    #[cfg(windows)]
+    let data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".local/share")));
+    if let Some(data) = data.filter(|p| p.is_absolute()) {
+        dirs.push(data.join("Kadr/models"));
+    }
+    Ok(dirs)
+}
+
+fn model_path(a: &Value, dirs: &[PathBuf], vad: bool) -> Res<PathBuf> {
+    let key = if vad { "vad_model_path" } else { "model_path" };
+    if a.get(key).is_some() {
+        if !vad && a.get("model").is_some() {
+            return Err("Specify either model or model_path".into());
+        }
+        return file_path(a, key, "bin");
+    }
+    let id = if vad {
+        "silero-v6.2.0"
+    } else {
+        a.get("model")
+            .map_or(Some("tiny-q5_1"), Value::as_str)
+            .filter(|s| {
+                s.len() <= 96
+                    && s.starts_with(|c: char| c.is_ascii_alphanumeric())
+                    && s.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+            })
+            .ok_or("Invalid model ID, e.g. tiny-q5_1 or base")?
+    };
+    let file = format!("ggml-{id}.bin");
+    dirs.iter().map(|dir| dir.join(&file)).find(|p| p.is_file())
+        .ok_or_else(|| format!("Missing {file}. Supply an absolute {key} or install the model in models/ next to the MCP server."))
+}
+
+fn configure_vad(cmd: &mut Command, a: &Value, dirs: &[PathBuf]) -> Res<Option<PathBuf>> {
+    if !a
+        .get("vad")
+        .map_or(Some(false), Value::as_bool)
+        .ok_or("Expected boolean vad")?
+    {
+        return Ok(None);
+    }
+    let model = model_path(a, dirs, true)?;
+    check_model(&model, true)?;
+    cmd.arg("--vad").arg("--vad-model").arg(&model);
+    for (key, max) in [
+        ("vad_min_speech_duration_ms", 60000),
+        ("vad_min_silence_duration_ms", 60000),
+        ("vad_speech_pad_ms", 5000),
+    ] {
+        if let Some(value) = a.get(key) {
+            let n = value
+                .as_u64()
+                .filter(|n| *n <= max)
+                .ok_or_else(|| format!("{key} must be an integer in 0..={max}"))?;
+            cmd.arg(format!("--{}", key.replace('_', "-")))
+                .arg(n.to_string());
+        }
+    }
+    for (key, min, max) in [
+        ("vad_threshold", 0., 1.),
+        ("vad_max_speech_duration_s", 1., 7200.),
+        ("vad_samples_overlap", 0., 5.),
+    ] {
+        if let Some(value) = a.get(key) {
+            let n = value
+                .as_f64()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or_else(|| format!("{key} must be a number in {min}..={max}"))?;
+            cmd.arg(format!("--{}", key.replace('_', "-")))
+                .arg(n.to_string());
+        }
+    }
+    Ok(Some(model))
 }
 
 // Read only chunk headers. WAV files produced by FFmpeg may contain LIST/JUNK chunks.
@@ -251,17 +349,8 @@ pub fn run(a: &Value) -> Res<Value> {
 }
 fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
     let wav = file_path(a, "wav_path", "wav")?;
-    let model = if a.get("model_path").is_some() {
-        file_path(a, "model_path", "bin")?
-    } else {
-        let bundled = env::current_exe()
-            .map_err(|e| e.to_string())?
-            .with_file_name("ggml-tiny-q5_1.bin");
-        if !bundled.is_file() {
-            return Err("No bundled ggml-tiny-q5_1.bin. Supply an absolute model_path or install the model next to the MCP server.".into());
-        }
-        bundled
-    };
+    let dirs = model_dirs()?;
+    let model = model_path(a, &dirs, false)?;
     let language = a
         .get("language")
         .map_or(Some("auto"), Value::as_str)
@@ -295,7 +384,7 @@ fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
         }
     }
     let duration_ms = check_wav(&wav)?;
-    check_model(&model)?;
+    check_model(&model, false)?;
     let mut cmd = Command::new(cli()?);
     cmd.arg("-m")
         .arg(&model)
@@ -308,12 +397,13 @@ fn transcribe(a: &Value, cli: impl FnOnce() -> Res<PathBuf>) -> Res<Value> {
     if translate {
         cmd.arg("-tr");
     }
+    let vad_model = configure_vad(&mut cmd, a, &dirs)?;
     let srt = execute(&mut cmd, Duration::from_secs(timeout))?;
     if let Some(path) = &output {
         save(path, &srt)?
     }
     Ok(
-        json!({"srt":srt,"model_path":model,"output_path":output,"language":language,"translate":translate,"duration_ms":duration_ms}),
+        json!({"srt":srt,"model_path":model,"vad":vad_model.is_some(),"vad_model_path":vad_model,"output_path":output,"language":language,"translate":translate,"duration_ms":duration_ms}),
     )
 }
 
@@ -343,11 +433,11 @@ mod tests {
         fs::write(&file, wav()).unwrap();
         assert_eq!(check_wav(&file).unwrap(), 1);
         fs::write(&model, b"bad!").unwrap();
-        assert!(check_model(&model).is_err());
+        assert!(check_model(&model, false).is_err());
         let base = json!({"wav_path":file,"model_path":model});
         let never = || panic!("invalid invocation reached process launch");
         assert!(transcribe(&base, never).unwrap_err().contains("GGML"));
-        fs::write(&model, b"lmgg").unwrap();
+        fs::write(&model, b"lmggwhisper-header").unwrap();
         for (k, v) in [
             ("language", json!("ja -m a")),
             ("timeout_sec", json!(0)),
@@ -395,5 +485,87 @@ mod tests {
         assert_eq!(result["srt"], saved);
         assert!(saved.contains(" --> ") && saved.to_lowercase().contains("americans"));
         assert!(run(&a).unwrap_err().contains("already exists"));
+    }
+
+    #[test]
+    fn local_whisper_and_silero_models() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = [temp.path().join("missing"), temp.path().to_owned()];
+        let speech = temp.path().join("ggml-small.en-q5_1.bin");
+        let vad = temp.path().join("ggml-silero-v6.2.0.bin");
+        fs::write(&speech, b"lmggwhisper-header").unwrap();
+        fs::write(&vad, SILERO_HEADER).unwrap();
+        assert_eq!(
+            model_path(&json!({"model":"small.en-q5_1"}), &dirs, false).unwrap(),
+            speech
+        );
+        assert!(check_model(&speech, true).is_err());
+        assert!(check_model(&vad, false).is_err());
+        assert!(model_path(&json!({"model_path":speech,"model":"base"}), &dirs, false).is_err());
+        for v in ["../secret", r"c:\secret", "./test", "-foo", ""] {
+            assert!(model_path(&json!({"model":v}), &dirs, false)
+                .unwrap_err()
+                .contains("Invalid model ID"));
+        }
+        let mut cmd = Command::new(CLI);
+        assert_eq!(configure_vad(&mut cmd, &json!({}), &dirs).unwrap(), None);
+        assert_eq!(cmd.get_args().count(), 0);
+        let args = json!({"vad":true,"vad_threshold":0.65,"vad_min_speech_duration_ms":240,"vad_min_silence_duration_ms":150,"vad_max_speech_duration_s":12.5,"vad_speech_pad_ms":0,"vad_samples_overlap":0.2});
+        assert_eq!(
+            configure_vad(&mut cmd, &args, &dirs).unwrap(),
+            Some(vad.clone())
+        );
+        let flags: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert_eq!(
+            flags,
+            [
+                "--vad",
+                "--vad-model",
+                vad.to_str().unwrap(),
+                "--vad-min-speech-duration-ms",
+                "240",
+                "--vad-min-silence-duration-ms",
+                "150",
+                "--vad-speech-pad-ms",
+                "0",
+                "--vad-threshold",
+                "0.65",
+                "--vad-max-speech-duration-s",
+                "12.5",
+                "--vad-samples-overlap",
+                "0.2"
+            ]
+        );
+        for (k, v) in [
+            ("vad", json!("false")),
+            ("vad_threshold", json!(-1)),
+            ("vad_min_speech_duration_ms", json!(0.1)),
+            ("vad_min_silence_duration_ms", json!(60001)),
+            ("vad_max_speech_duration_s", json!(0)),
+            ("vad_samples_overlap", json!(6)),
+            ("vad_speech_pad_ms", json!(5001)),
+            ("vad_model_path", json!("relative.bin")),
+        ] {
+            let mut bad = args.clone();
+            bad[k] = v;
+            assert!(configure_vad(&mut Command::new(CLI), &bad, &dirs)
+                .unwrap_err()
+                .contains(k));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local whisper-cli, KADR_TEST_WAV=jfk.wav, KADR_TEST_MODEL and KADR_TEST_VAD"]
+    fn real_transcription_vad() {
+        let vad = env::var("KADR_TEST_VAD").unwrap();
+        let a = json!({"wav_path":env::var("KADR_TEST_WAV").unwrap(),"model_path":env::var("KADR_TEST_MODEL").unwrap(),"language":"en","threads":2,"vad":true,"vad_model_path":vad,"vad_threshold":0.45,"vad_min_silence_duration_ms":150});
+        let result = run(&a).unwrap();
+        assert_eq!(result["vad"], true);
+        assert_eq!(result["vad_model_path"], vad);
+        let srt = result["srt"].as_str().unwrap();
+        assert!(
+            srt.contains(" --> ") && srt.to_lowercase().contains("americans"),
+            "{srt}"
+        );
     }
 }

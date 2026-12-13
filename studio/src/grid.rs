@@ -23,12 +23,14 @@ const SEARCH: f32 = 34.;
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum Action {
     Select(usize),
+    Menu(usize, &'static str),
     Add,
     Delete,
 }
 
 #[derive(Default)]
 pub struct GridState {
+    pub marked: BTreeSet<usize>,
     visible: Vec<usize>,
     styles: Vec<String>,
     style: Option<String>,
@@ -50,6 +52,13 @@ fn playing(row: &Value, time: i64) -> bool {
     row["comment"] != true && time_of(row, "start_ms") <= time && time < time_of(row, "end_ms")
 }
 impl GridState {
+    pub fn range(&self, a: usize, b: usize) -> BTreeSet<usize> {
+        self.visible
+            .iter()
+            .copied()
+            .filter(|i| (a.min(b)..=a.max(b)).contains(i))
+            .collect()
+    }
     /// Call on document replacement or edits. Focus from the timeline takes
     /// precedence over a stale filter which would hide the requested row.
     pub fn refresh(&mut self, rows: &[Value], focus: Option<usize>) {
@@ -395,7 +404,7 @@ fn toolbar(
         next(69.),
         Icon::Search,
         "Поиск",
-        "Поиск по тексту, стилю или актёру (Ctrl+F)",
+        "Поиск по тексту, стилю или актёру (Ctrl+Shift+F)",
         true,
         state.searching,
     );
@@ -447,7 +456,8 @@ fn toolbar(
         },
         false,
     );
-    let shortcut = ui.is_enabled() && ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F));
+    let shortcut = ui.is_enabled()
+        && ui.input_mut(|i| i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::F));
     if shortcut || search {
         state.searching = shortcut || !state.searching;
         if !state.searching {
@@ -548,7 +558,8 @@ fn draw_row(
     odd: bool,
     selected: bool,
     playing: bool,
-) -> bool {
+    marked: usize,
+) -> Option<Action> {
     let response = ui.interact(r, ui.id().with(("event", index)), Sense::click());
     let p = ui.painter();
     let hover = response.hovered();
@@ -661,7 +672,54 @@ fn draw_row(
         if comment { SUB } else { TEXT },
         false,
     );
-    let clicked = response.clicked();
+    let mut result = if response.clicked() || (response.secondary_clicked() && !selected) {
+        Some(Action::Select(index))
+    } else {
+        None
+    };
+    response.context_menu(|ui| {
+        use crate::actions::item;
+        ui.set_width(258.);
+        ui.spacing_mut().item_spacing.y = 1.;
+        ui.label(
+            RichText::new(if selected && marked > 1 {
+                format!("Выбрано реплик   {marked}")
+            } else {
+                format!("Реплика № {id}     {}", clock(start))
+            })
+            .size(12.)
+            .color(ACCENT),
+        );
+        ui.separator();
+        for (k, name, hot) in [
+            ("kadr/line", "Параметры реплики…", ""),
+            ("kadr/copy", "Копировать текст", ""),
+            ("edit/line/duplicate", "Дублировать…", "Ctrl+D"),
+            ("subtitle/insert/before", "Вставить перед", ""),
+            ("subtitle/insert/after", "Вставить после", ""),
+            ("", "", ""),
+            ("edit/line/split/estimate", "Разделить…", ""),
+            ("time/shift", "Сдвинуть время…", ""),
+            (
+                "kadr/comment",
+                if comment {
+                    "Вернуть в диалог"
+                } else {
+                    "В комментарий"
+                },
+                "",
+            ),
+            ("kadr/text", "Обработка текста…", ""),
+            ("", "", ""),
+            ("edit/line/delete", "Удалить", "Del"),
+        ] {
+            if k.is_empty() {
+                ui.separator();
+            } else if item(ui, k, name, hot) {
+                result = Some(Action::Menu(index, k));
+            }
+        }
+    });
     response.on_hover_ui(|ui| {
         ui.set_max_width(410.);
         let actor = field(row, "actor");
@@ -683,7 +741,7 @@ fn draw_row(
         };
         ui.add(Label::new(body).wrap());
     });
-    clicked
+    result
 }
 
 /// The caller owns selection and may reject changes while an edit is pending.
@@ -833,20 +891,22 @@ pub fn show(
             let row = &rows[i];
             let (r, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::hover());
-            if ui.is_rect_visible(r)
-                && draw_row(
-                    ui,
-                    r,
-                    &cols,
-                    row,
-                    i,
-                    pos % 2 == 1,
-                    i == selected,
-                    playing(row, time),
-                )
-            {
+            if !ui.is_rect_visible(r) {
+                continue;
+            }
+            if let Some(next) = draw_row(
+                ui,
+                r,
+                &cols,
+                row,
+                i,
+                pos % 2 == 1,
+                i == selected || state.marked.contains(&i),
+                playing(row, time),
+                state.marked.len(),
+            ) {
                 state.keyboard = true;
-                action = Some(Action::Select(i));
+                action = Some(next);
             }
         }
     });
