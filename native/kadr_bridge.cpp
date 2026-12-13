@@ -1,6 +1,9 @@
 #include "ass_attachment.h"
 #include "subtitle_format.h"
+#include <cstdio>
+#include <ctime>
 #include <libaegisub/audio/provider.h>
+#include <libaegisub/exception.h>
 #include <wx/dialog.h>
 #include <wx/fontenum.h>
 #include <wx/imagjpeg.h>
@@ -365,6 +368,9 @@ struct Bridge final : wxTimer {
                      AssFile::COMMIT_SCRIPTINFO | AssFile::COMMIT_STYLES |
                          AssFile::COMMIT_DIAG_ADDREM |
                          AssFile::COMMIT_DIAG_FULL | AssFile::COMMIT_ORDER);
+      std::fprintf(stderr, "[%lld] Kadr publish completed (%d events)\n",
+                   (long long)std::time(nullptr), index);
+      std::fflush(stderr);
       revision.clear();
       return {{"applied", true}};
     }
@@ -454,6 +460,8 @@ struct Bridge final : wxTimer {
     Json result;
     try {
       result = run(q);
+    } catch (const agi::Exception &e) {
+      result = {{"error", e.GetMessage()}};
     } catch (const std::exception &e) {
       result = {{"error", e.what()}};
     } catch (...) {
