@@ -206,10 +206,11 @@ impl Client {
             _ => {}
         }
         let mut snapshot = match op {
-            "edit" | "add" | "delete" => {
+            "edit" | "add" | "delete" | "style" => {
                 let (tool, args) = match op {
                     "edit" => ("ass_edit", json!({"edits":[a]})),
                     "add" => ("ass_add", a),
+                    "style" => ("ass_style", a),
                     _ => ("ass_delete", a),
                 };
                 call(tool, args)?;

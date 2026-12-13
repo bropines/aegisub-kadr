@@ -1,32 +1,6 @@
 use super::*;
 use controls::{stamp, tool};
 impl Studio {
-    pub(crate) fn switch(&mut self, classic: bool) {
-        if self.classic == classic {
-            return;
-        }
-        if self.dirty {
-            self.fail("Примените или сбросьте изменения реплики");
-            return;
-        }
-        if self.locked {
-            return;
-        }
-        if classic {
-            if !self.host.editor() {
-                self.fail("Откройте Studio с закрытым отдельным Aegisub");
-                return;
-            }
-            if self.playing {
-                self.player("pause", 0);
-            }
-            self.playing = false;
-        } else {
-            self.host.view(0);
-            self.send("project_pull", json!({}));
-        }
-        self.classic = classic;
-    }
     fn header(&mut self, ui: &mut Ui) {
         ui.horizontal_centered(|ui|{
  ui.spacing_mut().item_spacing.x=5.;
@@ -35,14 +9,7 @@ impl Studio {
  for (i,h) in [7.,13.,20.,10.,15.].iter().enumerate(){let x=r.left()+3.+i as f32*4.;p.vline(x,r.center().y-h/2. ..=r.center().y+h/2.,Stroke::new(2.4_f32,ACCENT));}
  ui.label(RichText::new("Kadr").strong().size(17.));
  ui.add_space(12.);
- for (title,value) in [("Монтаж",false),("Aegisub",true)]{
- let active=self.classic==value;
- let b=ui.add(Button::new(RichText::new(title).color(if active {ACCENT}else{MUTED}).strong()).frame(false).min_size(vec2(78.,32.)));
- if active{ui.painter().hline(b.rect.x_range(),ui.max_rect().bottom()-1.,Stroke::new(2.0_f32,ACCENT));}
- if b.on_hover_cursor(CursorIcon::PointingHand).clicked(){self.switch(value);}
- }
  ui.separator();
- if !self.classic{
             ui.menu_button("Проект", |ui| {
                 for (name, cmd) in [
                     ("Новые субтитры", "project_new"),
@@ -62,6 +29,10 @@ impl Studio {
                     }
                 }
                 ui.separator();
+                if button(ui,"Открыть полный редактор…") {
+                    ui.close_menu();
+                    self.run_action(65535);
+                }
                 for (title,codex) in [("Скопировать MCP для Codex",true),("Скопировать MCP в JSON",false)]{
                     if button(ui,title){
                         let exe=backend::home().join("aegisub-kadr.exe");
@@ -91,45 +62,7 @@ impl Studio {
  if tool(ui,"sync",if self.connected{"MCP"}else{"Подключить"},"Обновить из редактора и получить опубликованные изменения агента"){
  self.send(if self.connected{"project_pull"}else{"connect"},json!({}));}
  });
- }else{
- ui.label(label("Полный редактор"));
- ui.with_layout(Layout::right_to_left(Align::Center),|ui|{ui.label(label("Вернитесь в «Монтаж» для обновления проекта"));});
- }
  });
-    }
-    fn menus(&mut self, ctx: &Context) {
-        TopBottomPanel::top("native-menus")
-            .exact_height(31.)
-            .frame(
-                Frame::new()
-                    .fill(RAISED)
-                    .inner_margin(Margin::symmetric(8, 0)),
-            )
-            .show(ctx, |ui| {
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 1.;
-                    for (i, name) in self.doc["snapshot"]["menus"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .enumerate()
-                    {
-                        let b = ui.add(
-                            Button::new(RichText::new(name.as_str().unwrap_or("")).size(13.))
-                                .frame(false),
-                        );
-                        if b.clicked() {
-                            self.host
-                                .menu(i, (b.rect.left() * ctx.pixels_per_point()) as usize);
-                        }
-                    }
-                });
-            });
-        let top = (ctx.available_rect().top() * ctx.pixels_per_point()).round() as usize;
-        self.host.view(top);
-        CentralPanel::default()
-            .frame(Frame::new().fill(BG))
-            .show(ctx, |_| {});
     }
     fn editor(&mut self, ui: &mut Ui) {
         ui.spacing_mut().item_spacing = vec2(6., 5.);
@@ -324,24 +257,26 @@ impl Studio {
             .show(ui, |ui| self.editor(ui));
     }
     fn preview(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.add_space(7.);
-            ui.label(RichText::new(short(leaf(self.file("video")), 40)).size(13.));
-            if self.host.get("Kadr.Draft") != 0 {
-                ui.label(RichText::new("Черновик агента").size(12.).color(ACCENT));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(8.);
-                if let Some(texture) = &self.texture {
-                    ui.label(label(format!(
-                        "{} × {}     •     Кадр {}",
-                        texture.size()[0],
-                        texture.size()[1],
-                        self.frame
-                    )));
+        if self.video() || self.texture.is_some() {
+            ui.horizontal(|ui| {
+                ui.add_space(7.);
+                ui.label(RichText::new(short(leaf(self.file("video")), 40)).size(13.));
+                if self.host.get("Kadr.Draft") != 0 {
+                    ui.label(RichText::new("Черновик агента").size(12.).color(ACCENT));
                 }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(8.);
+                    if let Some(texture) = &self.texture {
+                        ui.label(label(format!(
+                            "{} × {}     •     Кадр {}",
+                            texture.size()[0],
+                            texture.size()[1],
+                            self.frame
+                        )));
+                    }
+                });
             });
-        });
+        }
         let mut row = self.rows.get(self.selected).cloned().unwrap_or(Value::Null);
         if let Some(style) = self.doc["styles"]
             .as_array()
@@ -376,15 +311,7 @@ impl Studio {
         }
         if !self.video() && size.y > 170. {
             let r = Rect::from_center_size(before + size / 2. + vec2(0., 51.), vec2(154., 36.));
-            if ui
-                .put(
-                    r,
-                    Button::new(RichText::new("Открыть видео").color(BG).strong())
-                        .fill(ACCENT)
-                        .corner_radius(8),
-                )
-                .clicked()
-            {
+            if canvas::open_video_button(ui, r) {
                 self.open("video_open");
             }
         }
@@ -414,7 +341,7 @@ impl Studio {
                 if tool(ui, "next", "", "Следующий кадр   Вправо") {
                     self.player("step", 1);
                 }
-                ui.separator();
+                controls::divider(ui);
                 if tool(ui, "line", "Реплика", "Воспроизвести выделенную реплику")
                 {
                     self.send("select", json!({"id":self.selected+1}));
@@ -474,6 +401,10 @@ impl Studio {
         }
     }
     fn lifecycle(&mut self, ctx: &Context) {
+        if self.classic && self.host.get("Kadr.Action") == 0 {
+            self.classic = false;
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         if self.owned
             && !self.classic
             && self.connected
@@ -499,7 +430,7 @@ impl Studio {
         if self.host.get("Kadr.Failed") != 0 {
             self.classic = false;
             self.host.set("Kadr.Failed", 0);
-            self.fail("Не удалось встроить окно Aegisub");
+            self.fail("Команда недоступна для текущего проекта или выделения");
         }
         if self.host.editor() {
             self.owned = true;
@@ -507,7 +438,7 @@ impl Studio {
         if self.owned && !self.host.editor() {
             self.owned = false;
             self.host.set("Kadr.Close", 0);
-            self.host.view(0);
+            self.host.set("Kadr.Action", 0);
             self.host.set("Kadr.Editor", 0);
             self.connected = false;
             self.classic = false;
@@ -526,6 +457,12 @@ impl Studio {
             && (self.owned || self.dirty || self.locked)
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            if self.classic {
+                if self.host.get("Kadr.Action") == 65535 {
+                    self.host.set("Kadr.Back", 1);
+                }
+                return;
+            }
             if self.dirty && !self.locked {
                 self.closing = true;
             } else if self.owned && !self.locked && !self.quitting {
@@ -533,7 +470,11 @@ impl Studio {
             }
         }
         if self.owned {
-            ctx.request_repaint_after(Duration::from_millis(if self.quitting { 50 } else { 500 }));
+            ctx.request_repaint_after(Duration::from_millis(if self.quitting || self.classic {
+                50
+            } else {
+                500
+            }));
         }
     }
     pub(crate) fn quit(&mut self, ctx: &Context) {
@@ -552,8 +493,14 @@ impl eframe::App for Studio {
         self.lifecycle(ctx);
         #[cfg(feature = "smoke")]
         self.smoke(ctx);
-        let enabled =
-            !self.locked && !self.whisper && !self.confirm && !self.closing && !self.quitting;
+        let enabled = !self.styles.is_open()
+            && self.search.is_none()
+            && !self.classic
+            && !self.locked
+            && !self.whisper
+            && !self.confirm
+            && !self.closing
+            && !self.quitting;
         if enabled && !self.classic {
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::O)) {
                 self.open("project_open");
@@ -612,8 +559,16 @@ impl eframe::App for Studio {
                 }
                 self.header(ui);
             });
-        if self.classic {
-            self.menus(ctx);
+        if self.classic && self.host.get("Kadr.Action") == 65535 {
+            CentralPanel::default().show(ctx, |ui| {
+                ui.add_space(ui.available_height() * 0.38);
+                ui.vertical_centered(|ui| {
+                    ui.heading("Проект открыт в полном редакторе");
+                    if primary(ui, "Вернуться в Studio") {
+                        self.host.set("Kadr.Back", 1);
+                    }
+                });
+            });
             return;
         }
         TopBottomPanel::bottom("status")
@@ -625,7 +580,7 @@ impl eframe::App for Studio {
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if self.locked {
+                    if self.locked || self.classic {
                         ui.spinner();
                     } else {
                         let (r, _) = ui.allocate_exact_size(vec2(8., 8.), Sense::hover());
@@ -664,6 +619,7 @@ impl eframe::App for Studio {
                     });
                 });
             });
+        self.actions(ctx, enabled);
         let h = ctx.screen_rect().height();
         TopBottomPanel::bottom("timeline")
             .resizable(true)
@@ -697,5 +653,9 @@ impl eframe::App for Studio {
                 self.preview(ui);
             });
         self.dialogs(ctx);
+        self.action_search(ctx);
+        if let Some(args) = self.styles.show(ctx, &self.doc) {
+            self.send("style", args);
+        }
     }
 }

@@ -149,7 +149,13 @@ struct Bridge final : wxTimer {
   steady_clock::time_point activeUntil{};
   Bridge(agi::Context *c, fs::path dir)
       : c(c), dir(dir), onCommit(c->ass->AddCommitListener(
-                            [this] { playerNeedsCheck = true; })) {
+                            [this] {
+                              playerNeedsCheck = true;
+#ifdef _WIN32
+                              if (!busy && host.owner)
+                                SetPropW(host.owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
+#endif
+                            })) {
     if (!wxImage::FindHandler(wxBITMAP_TYPE_JPEG))
       wxImage::AddHandler(new wxJPEGHandler);
 #ifdef _WIN32
@@ -195,7 +201,8 @@ struct Bridge final : wxTimer {
       result.push_back(i.Id);
     return result;
   }
-  Json pull(std::string id) {
+  Json pull(const Json &q) {
+    auto id = q.at("id").get<std::string>();
     if (!revision.empty() && source == snapshot(*c->ass) && ids == keys() &&
         sameFiles())
       id = revision;
@@ -226,7 +233,7 @@ struct Bridge final : wxTimer {
       meta["time_ms"] =
           c->videoController->TimeAtFrame(c->videoController->GetFrameN());
 #ifdef _WIN32
-    host.describe(c->parent, meta);
+    host.describe(c, meta, q.value("studio", uint64_t(0)) == reinterpret_cast<uintptr_t>(host.owner));
 #endif
     return {{"snapshot", meta}, {"doc", source}};
   }
@@ -317,7 +324,7 @@ struct Bridge final : wxTimer {
               {"write", SubtitleFormat::GetWildcards(1)}};
     // Snapshot reads do not modify the editor.
     if (op == "project_pull")
-      return pull(q.at("id"));
+      return pull(q);
     check(!revision.empty() && q.at("revision") == revision && sameFiles(),
           "Project changed. Pull again.");
     // Commits (including undo, redo and file replacement) invalidate the
@@ -337,7 +344,7 @@ struct Bridge final : wxTimer {
         subs.Redo();
       }
       revision.clear();
-      return pull(q.at("id"));
+      return pull(q);
     }
     if (op == "audio_waveform") {
       auto p = c->project->AudioProvider();
@@ -433,7 +440,7 @@ struct Bridge final : wxTimer {
         }
       }
       revision.clear();
-      return pull(q.at("id"));
+      return pull(q);
     }
     if (op == "audio_export") {
       auto p = c->project->AudioProvider();

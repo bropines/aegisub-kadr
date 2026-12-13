@@ -3,13 +3,12 @@
 # WinForms stands in for Studio. Only the test processes use this portable profile.
 [CmdletBinding()]
 param(
-    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.5.0-windows-x64",
+    [string]$Bundle="$PSScriptRoot\..\outputs\aegisub-kadr-0.6.0-windows-x64",
     [string]$EditorExe="$Bundle\Aegisub\aegisub.exe",
     [string]$Media="$PSScriptRoot\..\work\kadr-project\studio.mkv",
     [string]$ServerExe="$Bundle\aegisub-kadr.exe",
     [int]$Width=1280,[int]$Height=720,
-    [switch]$SharedPixels,
-    [switch]$SkipMenu
+    [switch]$SharedPixels
 )
 $ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Windows.Forms
@@ -92,24 +91,13 @@ function Wait-HostState([string]$Purpose,[scriptblock]$Test,[int]$Timeout=6000) 
         [Windows.Forms.Application]::DoEvents()
         if (& $Test) {return}
         if ($editor.HasExited) {throw "Aegisub exited during $Purpose with code $($editor.ExitCode)"}
-        if ([KadrHostWin]::GetPropW($hwnd,'Kadr.Failed') -ne [IntPtr]::Zero) {throw "SetParent failed during $Purpose"}
+        if ([KadrHostWin]::GetPropW($hwnd,'Kadr.Failed') -ne [IntPtr]::Zero) {throw "Engine command failed during $Purpose"}
         Start-Sleep -Milliseconds 10
     } while ($timer.ElapsedMilliseconds -lt $Timeout)
     throw "Timeout: $Purpose; visible=$([KadrHostWin]::IsWindowVisible($child)), parent=$([KadrHostWin]::GetParent($child)), geometry=$([KadrHostWin]::Geometry($hwnd,$child)), popup=$([KadrHostWin]::Popup($child))"
 }
 function Set-HostFlag([string]$Key,[int]$Value){
     if (![KadrHostWin]::SetPropW($hwnd,$Key,[IntPtr]$Value)) {throw "Cannot set $Key"}
-}
-function Test-Geometry([int]$Top){
-    $expected=[KadrHostWin]::Expected($hwnd,$Top)
-    Wait-HostState "embed at $expected" {
-        [KadrHostWin]::GetParent($child) -eq $hwnd -and
-        [KadrHostWin]::IsWindowVisible($child) -and
-        [KadrHostWin]::Geometry($hwnd,$child) -eq $expected
-    }
-    if (([KadrHostWin]::GetWindowLongW($child,-16) -band 0x40000000) -eq 0 -or
-        [KadrHostWin]::GetMenu($child) -ne [IntPtr]::Zero) {throw 'Expected WS_CHILD with no native menu attached'}
-    Write-Host "Embedded at $expected"
 }
 function Invoke-HostCall([string]$Tool,[hashtable]$Parameters=@{}){
     $req=@{jsonrpc='2.0';id=$Tool;method='tools/call';params=@{name=$Tool;arguments=$Parameters}}
@@ -183,8 +171,8 @@ try {
     $null=Invoke-HostCall project_open @{path=$fixture}
     $snapshot=(Invoke-HostCall video_open @{path=$movie}).snapshot
     if ($snapshot.studio_hwnd -ne $hwnd.ToInt64()) {throw 'Incorrect host identity'}
-    if ($snapshot.menus.Count -lt 2 -or $snapshot.menus.Count -ne [KadrHostWin]::GetMenuItemCount($menu)) {throw 'Missing or inconsistent native menu metadata'}
-    Write-Host "Menus: $($snapshot.menus -join ', ')"
+    if ($SharedPixels -and $snapshot.actions.Count -lt 100){throw 'Missing commands'}
+    if (!$SharedPixels -and $snapshot.actions){throw 'Unexpected Studio data via MCP'}
     if ([KadrHostWin]::IsWindowVisible($child)) {throw 'Editor shown during project open'}
     if ($SharedPixels){
         $null=Invoke-HostCall project_preview @{enabled=$true}
@@ -195,8 +183,6 @@ try {
         if ([KadrHostWin]::GetPropW($hwnd,'Kadr.Draft').ToInt64()){throw 'Preview still active'}
         Write-Host "Draft on Studio monitor $Width x $Height"
     }
-    Set-HostFlag Kadr.View 86
-    Test-Geometry 86
     $seek=Invoke-HostCall video_player @{action='seek';time_ms=320;image=$true}
     $play=Invoke-HostCall video_player @{action='play'}
     Wait-HostState 'playback window' { $timer.ElapsedMilliseconds -ge 260 }
@@ -205,24 +191,16 @@ try {
     if (!$play.playing -or !$tick.playing -or $pause.playing -or $tick.frame -le $seek.frame) {throw 'Playback stalled'}
     Write-Host "Video frames $($seek.frame) -> $($tick.frame)"
     $window.ClientSize=[Drawing.Size]::new(1190,768)
-    Test-Geometry 86
-    if (!$SkipMenu) {
-        Set-HostFlag Kadr.MenuX 40
-        Set-HostFlag Kadr.Menu 1
-        Wait-HostState 'native popup' {[KadrHostWin]::Popup($child)} 3000
-        $null=[KadrHostWin]::PostMessageW($child,0x001F,[IntPtr]::Zero,[IntPtr]::Zero)
-        Wait-HostState 'dismiss popup' {![KadrHostWin]::Popup($child)}
-        Write-Host 'Native menu displayed and cancelled'
+    for ($i=0;$i -lt 40;$i++) {
+        $window.ClientSize=[Drawing.Size]::new((990+10*$i),(660+3*$i))
+        [Windows.Forms.Application]::DoEvents()
+        if ([KadrHostWin]::IsWindowVisible($child) -or [KadrHostWin]::GetParent($child) -ne [IntPtr]::Zero){throw 'Hidden engine attached during resize'}
     }
-    $null=[KadrHostWin]::RemovePropW($hwnd,'Kadr.View')
-    Wait-HostState 'detached and hidden' {
-        ![KadrHostWin]::IsWindowVisible($child) -and [KadrHostWin]::GetParent($child) -eq [IntPtr]::Zero -and [KadrHostWin]::GetMenu($child) -eq $menu
-    }
-    $null=Invoke-HostCall video_player @{action='status';image=$true}
-    Set-HostFlag Kadr.View 86
-    Test-Geometry 86
-    Set-HostFlag Kadr.View 105
-    Test-Geometry 105
+    Set-HostFlag Kadr.Action 65535
+    Wait-HostState 'full editor' {[KadrHostWin]::IsWindowVisible($child)}
+    if ([KadrHostWin]::GetMenu($child) -ne $menu -or [KadrHostWin]::GetParent($child) -ne [IntPtr]::Zero){throw 'Editor lost native layout'}
+    $null=[KadrHostWin]::PostMessageW($child,0x0010,[IntPtr]::Zero,[IntPtr]::Zero)
+    Wait-HostState 'return from full editor' {![KadrHostWin]::IsWindowVisible($child) -and [KadrHostWin]::GetPropW($hwnd,'Kadr.Action') -eq [IntPtr]::Zero}
     $null=Invoke-HostCall ass_edit @{edits=@(@{id=1;raw=$true;text='Check cancellation'})}
     $null=Invoke-HostCall project_publish
     Set-HostFlag Kadr.Close 1
@@ -230,7 +208,6 @@ try {
     $question=[KadrHostWin]::SaveQuestion($child)
     $null=[KadrHostWin]::PostMessageW($question,0x0111,[IntPtr]2,[IntPtr]::Zero)
     Wait-HostState 'cancel close' {[KadrHostWin]::GetPropW($hwnd,'Kadr.Close') -eq [IntPtr]::Zero}
-    Test-Geometry 105
     $after=(Invoke-HostCall project_pull).snapshot
     if (!$after.modified -or (Invoke-HostCall ass_read).lines[0].text -ne 'Check cancellation'){throw 'Cancelled close lost the edits'}
     $null=Invoke-HostCall project_save_as @{path="$root\saved.ass"}

@@ -18,14 +18,7 @@ impl Host {
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
             return Self(0);
         };
-        let id = h.hwnd.get() as usize;
-        #[cfg(windows)]
-        unsafe {
-            let hwnd = id as _;
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_CLIPCHILDREN as isize);
-        }
-        Self(id)
+        Self(h.hwnd.get() as usize)
     }
     pub fn get(self, key: &str) -> usize {
         #[cfg(windows)]
@@ -59,20 +52,11 @@ impl Host {
         #[cfg(not(windows))]
         false
     }
-    pub fn view(self, y: usize) {
-        if self.get("Kadr.View") != y {
-            self.set("Kadr.View", y)
-        }
-    }
-    pub fn menu(self, index: usize, x: usize) {
-        self.set("Kadr.MenuX", x);
-        self.set("Kadr.Menu", index + 1);
-    }
     #[cfg(all(feature = "smoke", windows))]
     pub fn visible(self) -> bool {
         unsafe {
             let window = self.get("Kadr.Editor") as _;
-            GetParent(window) == self.0 as _ && IsWindowVisible(window) != 0
+            IsWindowVisible(window) != 0
         }
     }
 }

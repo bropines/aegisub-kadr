@@ -1,26 +1,76 @@
 use super::*;
 
+/// A fixed-height divider. The parent horizontal layout can be taller than
+/// the controls, especially when a video has not been loaded yet.
+pub fn divider(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(9., 20.), Sense::hover());
+    let c = r.center();
+    ui.painter_at(r).vline(
+        c.x,
+        c.y - 8. ..=c.y + 8.,
+        (1., Color32::from_rgb(62, 64, 74)),
+    );
+}
+
 pub fn tool(ui: &mut Ui, shape: &str, caption: &str, tip: &str) -> bool {
-    let font = FontId::proportional(13.);
+    let compact = match shape {
+        "file" | "video" | "audio" => ui.ctx().screen_rect().width() < 1090.,
+        "mic" => ui.ctx().screen_rect().width() < 990.,
+        "line" => ui.available_width() < 101.,
+        _ => false,
+    };
+    let caption = if compact { "" } else { caption };
     let text = ui
         .painter()
-        .layout_no_wrap(caption.to_string(), font, WHITE);
+        .layout_no_wrap(caption.to_owned(), FontId::proportional(13.), WHITE);
     let width = if caption.is_empty() {
         29.
     } else {
-        32. + text.size().x
+        36. + text.size().x
     };
     let (r, resp) = ui.allocate_exact_size(vec2(width, 28.), Sense::click());
-    let p = ui.painter();
-    let color = if shape == "play" || shape == "pause" {
+    let p = ui.painter_at(r);
+    let primary = matches!(shape, "play" | "pause");
+    let pressed = resp.is_pointer_button_down_on();
+    let hover = resp.hovered() || resp.has_focus();
+    let color = if primary {
+        BG
+    } else if pressed {
         ACCENT
-    } else if resp.hovered() {
+    } else if hover {
         WHITE
     } else {
-        Color32::from_rgb(201, 205, 216)
+        Color32::from_rgb(202, 207, 220)
     };
-    if resp.hovered() {
-        p.rect_filled(r, 4, RAISED);
+    if primary {
+        let tint = if pressed {
+            Color32::from_rgb(131, 156, 235)
+        } else if hover {
+            Color32::from_rgb(182, 200, 255)
+        } else {
+            ACCENT
+        };
+        p.rect_filled(r, 6, tint);
+    } else if hover || pressed {
+        p.rect_filled(
+            r,
+            5,
+            if pressed {
+                Color32::from_rgb(49, 56, 79)
+            } else {
+                RAISED
+            },
+        );
+    } else if shape == "save" {
+        p.rect_filled(r, 5, Color32::from_rgb(42, 47, 63));
+    }
+    if resp.has_focus() {
+        p.rect_stroke(
+            r.shrink(1.),
+            5,
+            (1., if primary { BG } else { ACCENT }),
+            StrokeKind::Inside,
+        );
     }
     let c = pos2(r.left() + 14., r.center().y);
     let stroke = Stroke::new(1.45f32, color);
@@ -147,10 +197,10 @@ pub fn tool(ui: &mut Ui, shape: &str, caption: &str, tip: &str) -> bool {
         _ => {}
     }
     if !caption.is_empty() {
-        p.galley(
+        p.galley_with_override_text_color(
             pos2(r.left() + 27., r.center().y - text.size().y / 2.),
             text,
-            WHITE,
+            if shape == "save" { ACCENT } else { color },
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
@@ -178,6 +228,25 @@ pub fn stamp(time: &str) -> Option<i64> {
 }
 #[cfg(test)]
 mod tests {
+    use eframe::egui;
+    #[test]
+    fn divider_never_stretches_to_height_of_a_panel() {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal_centered(|ui| divider(ui));
+            });
+        });
+        let lines: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::LineSegment { points, .. } => Some((points[1] - points[0]).length()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, vec![16.]);
+    }
     use super::*;
     #[test]
     fn timestamps() {

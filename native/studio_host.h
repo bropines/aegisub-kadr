@@ -1,9 +1,10 @@
 #pragma once
 #ifdef _WIN32
+#include "command/command.h"
 #include <windows.h>
 #include <wx/menu.h>
 
-// Only the Studio process which created this editor controls the embedded view.
+// Only the Studio process which created this editor can request commands.
 // Standalone Aegisub and regular MCP clients do not use this transport.
 static HWND studioOwner() {
   const char *value = std::getenv("KADR_STUDIO_HWND");
@@ -16,11 +17,8 @@ static HWND studioOwner() {
 struct StudioHost {
   HWND owner = studioOwner(), child = nullptr;
   DWORD ownerPid = 0;
-  LONG_PTR style = 0, extended = 0;
-  HMENU menu = nullptr;
-  bool embedded = false;
-  RECT last{};
-  int lastTop = 0;
+  std::vector<std::string> actions;
+  bool classic = false;
   HANDLE mapping = nullptr;
   unsigned char *buffer = nullptr;
   size_t capacity = 0;
@@ -40,32 +38,58 @@ struct StudioHost {
       return;
     GetWindowThreadProcessId(owner, &ownerPid);
     child = static_cast<HWND>(frame->GetHandle());
-    style = GetWindowLongPtrW(child, GWL_STYLE);
-    extended = GetWindowLongPtrW(child, GWL_EXSTYLE);
-    menu = GetMenu(child);
     SetPropW(owner, L"Kadr.Editor", child);
+    frame->Bind(wxEVT_CLOSE_WINDOW, [this, frame](wxCloseEvent &evt) {
+      if (owner && classic && evt.CanVeto() &&
+          !GetPropW(owner, L"Kadr.Close")) {
+        evt.Veto();
+        finish(frame);
+      } else
+        evt.Skip();
+    });
   }
-  void describe(wxWindow *frame, Json &meta) {
+  void finish(wxWindow *frame) {
+    RemovePropW(owner, L"Kadr.Back");
+    frame->Hide();
+    classic = false;
+    SetPropW(owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
+    RemovePropW(owner, L"Kadr.Action");
+  }
+  void describe(agi::Context *ctx, Json &meta, bool local) {
     if (!owner)
       return;
     meta["studio_hwnd"] = reinterpret_cast<uintptr_t>(owner);
-    auto bar = static_cast<wxFrame *>(frame)->GetMenuBar();
-    meta["menus"] = Json::array();
-    for (size_t i = 0; bar && i < bar->GetMenuCount(); i++)
-      meta["menus"].push_back(bar->GetMenuLabelText(i).ToStdString(wxConvUTF8));
-  }
-  void detach(wxWindow *frame) {
-    if (!embedded)
+    if (!local || classic)
       return;
-    frame->Hide();
-    SetParent(child, nullptr);
-    SetWindowLongPtrW(child, GWL_STYLE, style & ~WS_VISIBLE);
-    SetWindowLongPtrW(child, GWL_EXSTYLE, extended);
-    SetMenu(child, menu);
-    SetWindowPos(child, nullptr, 0, 0, 0, 0,
-                 SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED |
-                     SWP_NOACTIVATE);
-    embedded = false;
+    actions.clear();
+    auto &list = meta["actions"] = Json::array();
+    for (auto key : cmd::get_registered_commands()) {
+      // Layout/focus operations target widgets in the optional full editor.
+      if (key.find("recent/") == 0 || key.find("app/display") == 0 ||
+          key.find("app/toggle") == 0 || key.find("video/tool/") == 0 ||
+          key.find("video/zoom/") == 0 || key.find("grid/tag") == 0 ||
+          key.find("audio/scroll") == 0 || key.find("audio/view") == 0 ||
+          key.find("audio/go_to") == 0 ||
+          key.find("tool/translation_assistant/") == 0 ||
+          key.find("tool/styling_assistant/") == 0 || key == "video/detach" ||
+          key == "video/focus_seek" || key == "video/copy_coordinates" ||
+          key == "video/reset_pan" || key == "app/new_window" ||
+          key == "app/exit" || key == "app/minimize" || key == "app/maximize" ||
+          key == "app/language")
+        continue;
+      try {
+        auto action = cmd::get(key);
+        auto title = action->StrDisplay(ctx).ToStdString(wxConvUTF8);
+        if (title.empty())
+          title = std::string(key);
+        actions.emplace_back(key);
+        list.push_back({{"id", actions.size()},
+                        {"key", actions.back()},
+                        {"title", title},
+                        {"help", action->StrHelp().ToStdString(wxConvUTF8)}});
+      } catch (...) {
+      }
+    }
   }
   bool update(agi::Context *ctx) {
     if (!owner)
@@ -75,7 +99,7 @@ struct StudioHost {
     GetWindowThreadProcessId(owner, &current);
     if (!current || current != ownerPid) {
       // A crashed shell must never strand a modified, invisible document.
-      detach(frame);
+      classic = false;
       owner = nullptr;
       if (ctx->subsController->IsModified()) {
         frame->Show();
@@ -85,64 +109,45 @@ struct StudioHost {
       return false;
     }
     if (GetPropW(owner, L"Kadr.Close")) {
-      detach(frame);
+      classic = false;
       frame->CallAfter([studio = owner, frame] {
         if (!frame->Close())
           RemovePropW(studio, L"Kadr.Close");
       });
       return false;
     }
-    int top = static_cast<int>(
-        reinterpret_cast<uintptr_t>(GetPropW(owner, L"Kadr.View")));
-    if (!top) {
-      detach(frame);
-      return true;
-    }
-    RECT bounds{};
-    GetClientRect(owner, &bounds);
-    if (bounds.bottom <= top || IsIconic(owner))
-      return true;
-    if (!embedded) {
-      SetMenu(child, nullptr);
-      SetWindowLongPtrW(
-          child, GWL_STYLE,
-          (style & ~(WS_POPUP | WS_CAPTION | WS_THICKFRAME | WS_SYSMENU |
-                     WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) |
-              WS_CHILD | WS_CLIPSIBLINGS);
-      SetWindowLongPtrW(child, GWL_EXSTYLE,
-                        extended & ~(WS_EX_APPWINDOW | WS_EX_WINDOWEDGE));
-      SetParent(child, owner);
-      embedded = true;
-      if (GetParent(child) != owner) {
-        detach(frame);
-        RemovePropW(owner, L"Kadr.View");
-        SetPropW(owner, L"Kadr.Failed", reinterpret_cast<HANDLE>(1));
-        return true;
+    auto id = reinterpret_cast<uintptr_t>(GetPropW(owner, L"Kadr.Action"));
+    if (classic) {
+      if (GetPropW(owner, L"Kadr.Back")) {
+        RemovePropW(owner, L"Kadr.Back");
+        finish(frame);
       }
-      lastTop = -1;
+      return true;
     }
-    if (top != lastTop || !EqualRect(&last, &bounds)) {
-      SetWindowPos(child, HWND_TOP, 0, top, bounds.right, bounds.bottom - top,
-                   SWP_FRAMECHANGED | SWP_NOACTIVATE);
-      if (!frame->IsShown())
-        frame->Show();
-      last = bounds;
-      lastTop = top;
+    if (!id)
+      return true;
+    if (id == 65535) {
+      classic = true;
+      frame->Show();
+      // STARTUPINFO can override the first ShowWindow with SW_HIDE.
+      if (!IsWindowVisible(child))
+        ShowWindow(child, SW_SHOWNORMAL);
+      frame->Raise();
+      return true;
     }
-    auto item = reinterpret_cast<uintptr_t>(RemovePropW(owner, L"Kadr.Menu"));
-    if (item && menu &&
-        item <= static_cast<uintptr_t>(GetMenuItemCount(menu))) {
-      POINT pt{static_cast<LONG>(
-                   reinterpret_cast<uintptr_t>(GetPropW(owner, L"Kadr.MenuX"))),
-               top};
-      ClientToScreen(owner, &pt);
-      auto popup = GetSubMenu(menu, static_cast<int>(item) - 1);
-      if (popup)
-        TrackPopupMenu(popup, TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON,
-                       pt.x, pt.y, 0, child, nullptr);
+    try {
+      auto action = cmd::get(actions.at(id - 1));
+      if (!action->Validate(ctx))
+        throw std::runtime_error("Unavailable");
+      (*action)(ctx);
+    } catch (...) {
+      SetPropW(owner, L"Kadr.Failed", reinterpret_cast<HANDLE>(1));
+      RemovePropW(owner, L"Kadr.Action");
       return false;
     }
-    return true;
+    SetPropW(owner, L"Kadr.Update", reinterpret_cast<HANDLE>(1));
+    RemovePropW(owner, L"Kadr.Action");
+    return false;
   }
   bool send(const VideoFrame &frame, Json &meta) {
     if (!owner || frame.width <= 0 || frame.height <= 0 ||

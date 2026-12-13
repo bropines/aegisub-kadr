@@ -1,4 +1,5 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
+mod actions;
 mod backend;
 mod canvas;
 mod controls;
@@ -7,6 +8,7 @@ mod host;
 mod picker;
 #[cfg(feature = "smoke")]
 mod smoke;
+mod styles;
 mod timeline;
 mod workspace;
 
@@ -97,6 +99,8 @@ struct Studio {
     rows: Vec<Value>,
     host: host::Host,
     classic: bool,
+    styles: styles::StyleEditor,
+    search: Option<String>,
     quitting: bool,
     owned: bool,
     grid: grid::GridState,
@@ -150,6 +154,8 @@ impl Studio {
             rows: vec![],
             host,
             classic: false,
+            styles: Default::default(),
+            search: None,
             quitting: false,
             owned: false,
             grid: Default::default(),
@@ -445,7 +451,10 @@ impl Studio {
         if !self.classic && self.playing && self.pending == 0 && Instant::now() >= self.next_frame {
             self.player("status", 0);
         }
-        if self.wave_retry.is_some_and(|t| t <= Instant::now()) && self.pending == 0 {
+        if !self.classic
+            && self.wave_retry.is_some_and(|t| t <= Instant::now())
+            && self.pending == 0
+        {
             self.wave_retry = None;
             self.send("wave", json!({}));
         }

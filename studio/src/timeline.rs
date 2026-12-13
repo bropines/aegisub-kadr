@@ -127,6 +127,7 @@ fn time_range(index: usize, first: i64, last: i64, duration: i64) -> Cue {
 pub struct TimelineState {
     from: f64,
     span: f64,
+    adaptive: bool,
     follow: bool,
     snap: bool,
     ms_per_point: f64,
@@ -142,6 +143,7 @@ impl Default for TimelineState {
         Self {
             from: 0.,
             span: 0.,
+            adaptive: true,
             follow: true,
             snap: true,
             ms_per_point: 1.,
@@ -212,6 +214,7 @@ impl TimelineState {
     }
     fn focus(&mut self, cue: Cue, duration: f64) {
         let length = (cue.end - cue.start) as f64;
+        self.adaptive = false;
         self.span = (length * 1.6).max(1000.).min(duration);
         self.from = cue.start as f64 - (self.span - length) * 0.5;
         self.follow = false;
@@ -223,6 +226,7 @@ impl TimelineState {
     }
     fn zoom(&mut self, factor: f64, anchor: f64, duration: f64) {
         let (before, old_from) = (self.span, self.from);
+        self.adaptive = false;
         self.span /= factor;
         self.constrain(duration);
         self.from = old_from + (before - self.span) * anchor.clamp(0., 1.);
@@ -289,10 +293,11 @@ impl TimelineState {
                 Rect::from_min_max(pos2(x, lane as f32), pos2(right, lane as f32)),
             ));
         }
-        let row = area.height() / used as f32;
+        let row = (area.height() / used as f32).min(60.);
+        let inset = (area.height() - row * used as f32) * 0.5;
         let mut active = None;
         for (i, (cue, rect)) in self.boxes.iter_mut().enumerate() {
-            let y = area.top() + rect.top() * row;
+            let y = area.top() + inset + rect.top() * row;
             rect.min.y = y + 1.;
             rect.max.y = y + row - 1.;
             if cue.index == selected {
@@ -381,15 +386,6 @@ fn grid(p: &Painter, view: View, ruler: Rect, bottom: f32) {
 fn waveform(p: &Painter, peaks: &[f32], view: View, area: Rect, duration: i64, playhead: f32) {
     let mid = area.center().y;
     if peaks.is_empty() {
-        if area.height() >= 19. {
-            p.text(
-                area.center(),
-                Align2::CENTER_CENTER,
-                "Нет аудиоданных",
-                FontId::proportional(12.),
-                MUTED,
-            );
-        }
         return;
     }
     p.line_segment(
@@ -445,7 +441,9 @@ fn label(line: &Value) -> String {
     }
     if result.trim().is_empty() {
         let text = line["text"].as_str().unwrap_or("");
-        if text.starts_with("{KadrBlock}") {
+        if text.trim().is_empty() {
+            "Пустая реплика".into()
+        } else if text.starts_with("{KadrBlock}") {
             "Подложка".into()
         } else if text.contains(r"\p1") {
             "Рисунок".into()
@@ -472,6 +470,9 @@ fn paint_cue(
     }
     let comment = line["comment"] == true;
     let fill = match (active, hovered, comment) {
+        (true, false, _) if line["text"].as_str().is_some_and(|s| s.trim().is_empty()) => {
+            Color32::from_rgb(35, 38, 46)
+        }
         (true, _, _) => ACTIVE,
         (_, true, _) => Color32::from_rgb(62, 68, 87),
         (_, _, true) => Color32::from_rgb(53, 47, 70),
@@ -624,6 +625,7 @@ fn toolbar(
         "Показать весь проект",
         state.span == duration as f64,
     ) {
+        state.adaptive = false;
         state.span = duration as f64;
         state.from = 0.;
     }
@@ -734,6 +736,22 @@ pub fn show(
         state.drag = None;
         return None;
     }
+    if duration <= 0 && lines.is_empty() && peaks.is_empty() {
+        let p = ui.painter_at(outer);
+        p.rect_filled(outer, 5., BASE);
+        p.text(
+            outer.center(),
+            Align2::CENTER_CENTER,
+            "Откройте субтитры или видео",
+            FontId::proportional(13.),
+            MUTED,
+        );
+        state.drag = None;
+        state.adaptive = true;
+        state.span = 0.;
+        state.from = 0.;
+        return None;
+    }
     let duration = if duration > 0 {
         duration.min(ASS_MAX)
     } else {
@@ -745,7 +763,14 @@ pub fn show(
             .clamp(1000, ASS_MAX)
     };
     let time = time.clamp(0, duration);
-    let duration_f = duration as f64;
+    // Keep a useful editing scale during startup and while audio is loading.
+    // The visual tail never changes the real seek limit or stretches audio.
+    let initial = (f64::from(outer.width()) * 12.).clamp(6000., 24000.);
+    let duration_f = if peaks.is_empty() && state.adaptive {
+        initial.max(duration as f64)
+    } else {
+        duration as f64
+    };
     let active = lines.get(selected).and_then(|r| Cue::read(selected, r));
     let header = if outer.height() >= 100. && outer.width() >= 235. {
         33.
@@ -757,8 +782,8 @@ pub fn show(
     let ruler = Rect::from_min_size(bounds.min, vec2(bounds.width(), ruler_height));
     let scroll = Rect::from_min_max(pos2(bounds.left(), bounds.bottom() - 11.), bounds.max);
     let available = scroll.top() - ruler.bottom();
-    let tracks = if peaks.is_empty() {
-        (available * 0.64).max(24.)
+    let tracks = if peaks.is_empty() || available < 39. {
+        available
     } else {
         (available * 0.45).max(24.)
     };
@@ -769,11 +794,17 @@ pub fn show(
     let wave = Rect::from_min_max(ruler.left_bottom(), track.right_top());
     let p = ui.painter_at(outer);
     p.rect_filled(outer, 5., BASE);
-    if state.span == 0. {
-        state.span = (f64::from(bounds.width()) * 14.)
-            .clamp(4500., 18000.)
-            .min(duration_f);
-        state.from = time as f64 - state.span * 0.25;
+    if state.adaptive && state.drag.is_none() {
+        let span = initial.min(duration_f);
+        if state.span != span {
+            let at = if state.span > 0. {
+                ((time as f64 - state.from) / state.span).clamp(0., 1.)
+            } else {
+                0.25
+            };
+            state.span = span;
+            state.from = time as f64 - span * at;
+        }
     }
     if state.follow
         && state.drag.is_none()
@@ -814,6 +845,7 @@ pub fn show(
     }
     state.layout(lines, track, selected);
     let view = state.view(bounds);
+    let scrollable = view.span < duration as f64;
     let grip = thumb(scroll, view, duration);
     let scroll_scale =
         (duration_f - state.span) / f64::from((scroll.width() - grip.width()).max(1.));
@@ -829,7 +861,7 @@ pub fn show(
                         from: view.from,
                         ms_per_point: -view.span / f64::from(view.width),
                     }
-                } else if scroll.contains(pos) {
+                } else if scrollable && scroll.contains(pos) {
                     state.follow = false;
                     let x = if grip.contains(pos) {
                         pos.x
@@ -841,9 +873,7 @@ pub fn show(
                         from: view.from,
                         ms_per_point: scroll_scale,
                     }
-                } else if let Some(cue) =
-                    active.filter(|_| shift && (wave.contains(pos) || ruler.contains(pos)))
-                {
+                } else if let Some(cue) = active.filter(|_| shift && bounds.contains(pos)) {
                     let anchor = view.seek(pos.x, duration);
                     let anchor = state
                         .nearest(anchor, cue.index, time, snap)
@@ -864,7 +894,7 @@ pub fn show(
     }
     if response.clicked() {
         if let Some(pos) = pointer {
-            if scroll.contains(pos) {
+            if scrollable && scroll.contains(pos) {
                 state.from += f64::from(pos.x - grip.center().x) * scroll_scale;
                 state.follow = false;
             } else if let Some((cue, _)) = state.hit(pos) {
@@ -960,7 +990,7 @@ pub fn show(
             None => match hovered {
                 Some((_, Part::Body)) => CursorIcon::Grab,
                 Some(_) => CursorIcon::ResizeHorizontal,
-                None if hover.is_some_and(|p| scroll.contains(p)) => CursorIcon::Grab,
+                None if scrollable && hover.is_some_and(|p| scroll.contains(p)) => CursorIcon::Grab,
                 _ => CursorIcon::Crosshair,
             },
         };
@@ -974,7 +1004,7 @@ pub fn show(
     let cursor = view.x(play_time);
     p.rect_filled(wave, 0., Color32::from_rgb(21, 22, 27));
     let highlighted = preview.or(active);
-    if let Some(cue) = highlighted {
+    if let Some(cue) = highlighted.filter(|_| wave.height() > 3.) {
         let r = Rect::from_min_max(
             pos2(view.x(cue.start), wave.top()),
             pos2(view.x(cue.end), wave.bottom()),
@@ -1107,6 +1137,9 @@ pub fn show(
         ));
     }
     p.rect_filled(scroll, 0., Color32::from_rgb(17, 18, 22));
+    if view.span >= duration as f64 {
+        return action;
+    }
     let handle = thumb(scroll, view, duration);
     p.rect_filled(
         handle,
@@ -1126,6 +1159,29 @@ mod tests {
     use super::*;
     use egui::{CentralPanel, Context, Event, RawInput};
     use serde_json::json;
+    #[test]
+    fn startup_adapts_until_manual_zoom() {
+        let ctx = Context::default();
+        let mut state = TimelineState::default();
+        let rows = [json!({"start_ms":0,"end_ms":5000,"text":""})];
+        let draw = |state: &mut TimelineState, width, duration, peaks: &[f32]| {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    show(ui, vec2(width, 170.), &rows, 0, 0, duration, peaks, state);
+                });
+            });
+        };
+        draw(&mut state, 900., 5000, &[]);
+        assert!(state.span > 5000.);
+        assert!(state.boxes[0].1.width() < 500.);
+        assert_eq!(label(&rows[0]), "Пустая реплика");
+        draw(&mut state, 1200., 60000, &[0.2; 10]);
+        assert_eq!(state.span, 14400.);
+        state.zoom(2., 0., 60000.);
+        draw(&mut state, 900., 60000, &[0.2; 10]);
+        assert_eq!(state.span, 7200.);
+    }
+
     #[test]
     fn snapping_handles_both_edges_without_warping_durations() {
         let mut state = TimelineState {

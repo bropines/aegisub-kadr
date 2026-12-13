@@ -248,43 +248,116 @@ impl Viewport {
 }
 
 fn empty(p: &Painter, outer: Rect) {
-    if outer.width() < 150. || outer.height() < 58. {
+    if outer.width() < 145. || outer.height() < 48. {
         return;
     }
-    let center = outer.center();
-    if outer.height() > 128. {
-        let c = center - vec2(0., 35.);
-        let film = Rect::from_center_size(c, vec2(54., 37.));
-        p.rect_filled(film, 7, Color32::from_rgb(39, 44, 58));
-        p.rect_stroke(
-            film,
-            7,
-            (1., Color32::from_rgb(76, 85, 110)),
-            StrokeKind::Inside,
-        );
-        for x in [-20., 20.] {
-            for y in [-10., 0., 10.] {
-                p.rect_filled(Rect::from_center_size(c + vec2(x, y), vec2(4., 5.)), 1, INK);
-            }
-        }
-        p.add(egui::Shape::convex_polygon(
-            vec![c + vec2(-4., -7.), c + vec2(-4., 7.), c + vec2(7., 0.)],
-            ACCENT,
-            Stroke::NONE,
-        ));
-    }
-    let text = if outer.width() > 230. {
+    let c = outer.center();
+    let tall = outer.height() > 170.;
+    let roomy = outer.height() >= 236. && outer.width() >= 325.;
+    let title = if outer.width() >= 225. {
         "Перетащите видео сюда"
     } else {
         "Нет видео"
     };
+    let ty = if tall {
+        c.y + 3.
+    } else if outer.height() > 126. {
+        c.y + 23.
+    } else {
+        c.y
+    };
+    if outer.height() > 126. {
+        let at = pos2(c.x, ty - if roomy { 55. } else { 40. });
+        let panel = Rect::from_center_size(at, vec2(54., 35.));
+        p.rect_filled(panel, 6, Color32::from_rgb(39, 44, 58));
+        p.rect_stroke(
+            panel,
+            6,
+            (1., Color32::from_rgb(83, 92, 118)),
+            StrokeKind::Inside,
+        );
+        for x in [-20., 20.] {
+            for y in [-9., 0., 9.] {
+                p.rect_filled(
+                    Rect::from_center_size(at + vec2(x, y), vec2(4., 4.)),
+                    1,
+                    INK,
+                );
+            }
+        }
+        p.add(egui::Shape::convex_polygon(
+            vec![at + vec2(-4., -7.), at + vec2(-4., 7.), at + vec2(7., 0.)],
+            ACCENT,
+            Stroke::NONE,
+        ));
+        if roomy {
+            for dx in [-1., 1.] {
+                for dy in [-1., 1.] {
+                    let corner = at + vec2(38. * dx, 28. * dy);
+                    p.add(egui::Shape::line(
+                        vec![
+                            corner - vec2(dx * 10., 0.),
+                            corner,
+                            corner - vec2(0., dy * 10.),
+                        ],
+                        Stroke::new(1.5_f32, Color32::from_rgb(82, 93, 124)),
+                    ));
+                }
+            }
+        }
+    }
     p.text(
-        center + vec2(0., 6.),
+        pos2(c.x, ty),
         Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(15.),
-        Color32::from_rgb(192, 196, 207),
+        title,
+        FontId::proportional(if roomy { 17. } else { 14. }),
+        Color32::from_rgb(211, 215, 226),
     );
+}
+
+/// Overlay on an already allocated canvas. Do not advance the parent cursor:
+/// ui.put() would move the next row back into the middle of the player.
+pub fn open_video_button(ui: &mut egui::Ui, rect: Rect) -> bool {
+    let response = ui
+        .interact(rect, ui.id().with("canvas-open-video"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let p = ui.painter_at(rect);
+    let fill = if response.is_pointer_button_down_on() {
+        Color32::from_rgb(131, 156, 235)
+    } else if response.hovered() {
+        Color32::from_rgb(181, 199, 255)
+    } else {
+        ACCENT
+    };
+    p.rect_filled(rect, 7, fill);
+    if response.has_focus() {
+        p.rect_stroke(rect.shrink(2.), 6, (1., INK), StrokeKind::Inside);
+    }
+    let text = p.layout_no_wrap("Открыть видео".into(), FontId::proportional(14.), INK);
+    let icon = rect.width() > text.size().x + 40.;
+    let t = rect.center() - text.size() * 0.5 + vec2(if icon { 12. } else { 0. }, 0.);
+    if icon {
+        let c = pos2(t.x - 16., rect.center().y);
+        let mut path = Vec::new();
+        for (x, y) in [
+            (-7., 6.),
+            (-7., -6.),
+            (-2., -6.),
+            (0., -4.),
+            (6., -4.),
+            (6., -1.),
+            (-4., -1.),
+            (-7., 6.),
+            (5., 6.),
+            (8., -1.),
+            (6., -1.),
+        ] {
+            path.push(c + vec2(x, y));
+        }
+        p.add(egui::Shape::line(path, Stroke::new(1.4_f32, INK)));
+    }
+    p.galley(t, text, INK);
+    response.clicked()
 }
 
 #[derive(Clone, Copy)]
@@ -921,6 +994,21 @@ fn overlay(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn open_button_does_not_move_player_controls_into_the_canvas() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let (player, _) = ui.allocate_exact_size(vec2(640., 360.), Sense::hover());
+                let before = ui.cursor().min;
+                let button =
+                    Rect::from_center_size(player.center() + vec2(0., 51.), vec2(154., 36.));
+                assert!(!open_video_button(ui, button));
+                assert_eq!(before, ui.cursor().min);
+                assert!(ui.cursor().top() >= player.bottom());
+            });
+        });
+    }
     use super::*;
     use egui::{Event, Modifiers};
     #[test]
