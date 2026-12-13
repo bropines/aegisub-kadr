@@ -4,6 +4,7 @@
 #include <ctime>
 #include <libaegisub/audio/provider.h>
 #include <libaegisub/exception.h>
+#include <libaegisub/path.h>
 #include <wx/dialog.h>
 #include <wx/fontenum.h>
 #include <wx/imagjpeg.h>
@@ -18,6 +19,7 @@
 #include "include/aegisub/subtitles_provider.h"
 #include "project.h"
 #include "selection_controller.h"
+#include "subs_controller.h"
 #include "video_controller.h"
 #include "video_frame.h"
 #include <chrono>
@@ -93,7 +95,18 @@ struct Bridge final : wxTimer {
   }
   agi::Context *c;
   fs::path dir;
-  std::string source, revision, video;
+  std::string source, revision, video, audio, subtitle;
+  std::string script() {
+    fs::path file(c->subsController->Filename().native());
+    return file.is_absolute() ? file.u8string() : "";
+  }
+  std::string soundtrack() {
+    return fs::path(c->project->AudioName().native()).u8string();
+  }
+  bool sameFiles() {
+    return subtitle == script() && audio == soundtrack() &&
+           video == fs::path(c->project->VideoName().native()).u8string();
+  }
   std::vector<int> ids;
   std::unique_ptr<DialogProgress> progress;
   std::unique_ptr<SubtitlesProvider> renderer;
@@ -141,7 +154,7 @@ struct Bridge final : wxTimer {
   }
   Json pull(std::string id) {
     if (!revision.empty() && source == snapshot(*c->ass) && ids == keys() &&
-        video == fs::path(c->project->VideoName().native()).u8string())
+        sameFiles())
       id = revision;
     else
       close();
@@ -149,8 +162,14 @@ struct Bridge final : wxTimer {
     source = snapshot(*c->ass);
     ids = keys();
     video = fs::path(c->project->VideoName().native()).u8string();
-    Json meta = {
-        {"revision", id}, {"video", video}, {"selection", Json::array()}};
+    audio = soundtrack();
+    subtitle = script();
+    Json meta = {{"subtitle", subtitle},
+                 {"audio", audio},
+                 {"modified", c->subsController->IsModified()},
+                 {"revision", id},
+                 {"video", video},
+                 {"selection", Json::array()}};
     int n = 0;
     for (auto &i : c->ass->Events) {
       ++n;
@@ -256,10 +275,112 @@ struct Bridge final : wxTimer {
               {"write", SubtitleFormat::GetWildcards(1)}};
     if (op == "project_pull")
       return pull(q.at("id"));
-    check(!revision.empty() && q.at("revision") == revision &&
-              video == fs::path(c->project->VideoName().native()).u8string() &&
+    check(!revision.empty() && q.at("revision") == revision && sameFiles() &&
               source == snapshot(*c->ass) && ids == keys(),
           "Project changed. Pull again.");
+    if (op == "project_new" || op == "project_close" || op == "project_open" ||
+        op == "video_open" || op == "audio_open" || op == "project_save" ||
+        op == "project_save_as") {
+      auto &subs = *c->subsController;
+      auto &project = *c->project;
+      if (op == "project_new" || op == "project_close" || op == "project_open")
+        check(!subs.IsModified(),
+              "Unsaved editor changes. Save before replacing the document.");
+      if (op == "project_new" || op == "project_close") {
+        if (op == "project_close") {
+          if (project.AudioProvider())
+            project.CloseAudio();
+          if (project.VideoProvider())
+            project.CloseVideo();
+          if (project.CanCloseTimecodes())
+            project.CloseTimecodes();
+          if (project.CanCloseKeyframes())
+            project.CloseKeyframes();
+        }
+        subs.Close();
+        c->path->SetToken("?script", "");
+        auto line = &*c->ass->Events.begin();
+        c->selectionController->SetSelectionAndActive({line}, line);
+      } else {
+        auto raw =
+            op == "project_save" ? subtitle : a.at("path").get<std::string>();
+        check(raw.find('\0') == std::string::npos, "Invalid path");
+        auto path = fs::u8path(raw).lexically_normal();
+        check(path.is_absolute(), "Absolute path required. Use project_save_as "
+                                  "for untitled documents.");
+        agi::fs::path file(path.native());
+        auto ext = path.extension().u8string();
+        std::transform(ext.begin(), ext.end(), ext.begin(),
+                       [](unsigned char ch) { return std::tolower(ch); });
+        if (op == "project_save_as" || op == "project_save") {
+          check(ext == ".ass" ||
+                    (op == "project_save" && (ext == ".srt" || ext == ".ssa") &&
+                     subs.CanSave()),
+                "Use project_save_as with a new .ass file to preserve "
+                "formatting.");
+          if (op == "project_save_as")
+            check(!fs::exists(fs::symlink_status(path)),
+                  "Destination exists. Choose a new .ass path.");
+          check(fs::is_directory(path.parent_path()),
+                "Missing output directory");
+          subs.Save(file, "UTF-8");
+        } else {
+          check(fs::is_regular_file(path),
+                "File missing or not a regular file");
+          if (op == "project_open") {
+            check(ext == ".ass" || ext == ".ssa" || ext == ".srt" ||
+                      ext == ".ttxt",
+                  "Expected ASS, SSA, SRT or TTXT");
+            project.LoadSubtitles(file, "UTF-8", false);
+            check(script() == path.u8string() && ids != keys(),
+                  "Subtitle load failed or cancelled");
+          } else if (op == "video_open") {
+            project.LoadVideo(file);
+            check(project.VideoProvider() && project.VideoName() == file,
+                  "Video load failed or cancelled");
+          } else {
+            project.LoadAudio(file);
+            check(project.AudioProvider() && project.AudioName() == file,
+                  "Audio load failed or cancelled");
+          }
+        }
+      }
+      revision.clear();
+      return pull(q.at("id"));
+    }
+    if (op == "audio_export") {
+      auto p = c->project->AudioProvider();
+      check(p, "No audio. Use audio_open first.");
+      int64_t rate = p->GetSampleRate(), start = a.at("offset").get<int64_t>();
+      check(rate > 0 && rate <= 768000, "Invalid sample rate");
+      int64_t total = p->GetNumSamples() * 16000 / rate;
+      int64_t end = std::min(total, a.value("stop", total));
+      check(start >= 0 && start < end && end - start <= 2147483629,
+            "Invalid WAV range or too large. Export a shorter segment.");
+      auto stop = std::min(end, start + 16000 * 15);
+      auto first = start * rate / 16000, last = (stop * rate + 15999) / 16000;
+      check(last <= p->GetDecodedSamples(),
+            "Audio still decoding. Retry when indexing finishes.");
+      std::vector<int16_t> buf(last - first);
+      p->GetInt16MonoAudio(buf.data(), first, last - first);
+      std::vector<unsigned char> data;
+      data.reserve((stop - start) * 2);
+      for (auto i = start; i < stop; ++i) {
+        // Integrate source samples over each output interval, including
+        // fractional edges.
+        int64_t sum = 0;
+        for (auto pos = i * rate; pos < (i + 1) * rate;) {
+          auto next = std::min((i + 1) * rate, (pos / 16000 + 1) * 16000);
+          sum += buf[pos / 16000 - first] * (next - pos);
+          pos = next;
+        }
+        uint16_t sample = static_cast<int16_t>(sum / rate);
+        data.push_back(sample & 255);
+        data.push_back(sample >> 8);
+      }
+      return {{"end", end},
+              {"pcm", wxBase64Encode(data.data(), data.size()).ToStdString()}};
+    }
     if (op == "video_timeline") {
       auto p = c->project->VideoProvider();
       check(p, "No video open");

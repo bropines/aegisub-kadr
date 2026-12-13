@@ -8,7 +8,19 @@ use std::{
 
 pub fn tools() -> Vec<Value> {
     let time = json!({"type":"integer","minimum":0,"maximum":2147483647});
+    let path =
+        json!({"type":"string","description":"Absolute local file path on the editor machine"});
+    let file = json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false});
+    let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     vec![
+        json!({"name":"project_open","description":"Open UTF-8 ASS/SSA/SRT/TTXT in Aegisub and pull. Keeps current media. Refuses unsaved edits.","inputSchema":file}),
+        json!({"name":"project_new","description":"Start blank subtitles keeping current media. Refuses unsaved edits.","inputSchema":empty}),
+        json!({"name":"project_close","description":"Close subtitles and media, leave editor open. Refuses unsaved edits.","inputSchema":empty}),
+        json!({"name":"project_save","description":"Overwrite the current subtitle file with editor contents in UTF-8. Ask before overwriting. Publish drafts first.","inputSchema":empty}),
+        json!({"name":"project_save_as","description":"Save editor contents to a new .ass file and switch to it. Publish drafts first. Never replaces existing files.","inputSchema":file}),
+        json!({"name":"video_open","description":"Load video in Aegisub and refresh snapshot. May also open its audio.","inputSchema":file}),
+        json!({"name":"audio_open","description":"Load a soundtrack from audio or video for audio_export or silence detection.","inputSchema":file}),
+        json!({"name":"audio_export","description":"Extract open audio for Whisper transcription to a new local mono PCM16 16000 Hz WAV. Optional millisecond range, default entire track. Does not run Whisper.","inputSchema":{"type":"object","properties":{"path":path,"start_ms":time,"end_ms":time},"required":["path"],"additionalProperties":false}}),
         json!({"name":"video_timeline","description":"Read frame times and absolute keyframe indices from the open video. Use offset 0 for timing tools.","inputSchema":{"type":"object","properties":{"offset":time,"limit":{"type":"integer","minimum":1,"maximum":10000}},"additionalProperties":false}}),
         json!({"name":"audio_silence","description":"Find quiet spans in up to 60 seconds of open audio. Peak threshold 0..32767, default 250. Returns intervals for timing_align_to_silence.","inputSchema":{"type":"object","properties":{"start_ms":time,"end_ms":time,"threshold":time,"min_ms":time},"required":["end_ms"],"additionalProperties":false}}),
         json!({"name":"font_list","description":"List installed editor fonts by optional substring.","inputSchema":{"type":"object","properties":{"contains":{"type":"string"}},"additionalProperties":false}}),
@@ -42,7 +54,12 @@ impl Project {
                 .unwrap()
                 .as_millis() as u64
         };
-        let deadline = now() + 15000;
+        let deadline = now()
+            + if matches!(op, "video_open" | "audio_open" | "project_open") {
+                300000
+            } else {
+                15000
+            };
         let mut msg = json!({"id":id,"op":op,"args":args,"deadline":deadline,"revision":self.context["revision"]});
         if op == "subtitle_export"
             || op == "project_publish"
@@ -77,6 +94,81 @@ impl Project {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
+    }
+    pub fn export_wav(&self, a: &Value) -> Result<Vec<Value>, String> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use std::io::{Seek, SeekFrom};
+        let path = std::path::Path::new(a["path"].as_str().ok_or("Missing path")?);
+        if !path.is_absolute()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("wav"))
+            || path.exists()
+        {
+            return Err("Choose a new absolute .wav path".into());
+        }
+        let sample = |key: &str| {
+            a[key]
+                .as_u64()
+                .filter(|n| *n <= i32::MAX as u64)
+                .map(|ms| ms * 16)
+                .ok_or("Invalid time")
+        };
+        let mut offset = if a.get("start_ms").is_some() {
+            sample("start_ms")?
+        } else {
+            0
+        };
+        let start = offset;
+        let mut stop = if a.get("end_ms").is_some() {
+            sample("end_ms")?
+        } else {
+            u64::MAX
+        };
+        if stop <= start {
+            return Err("Invalid audio range".into());
+        }
+        let io = |e: std::io::Error| e.to_string();
+        let mut out =
+            tempfile::NamedTempFile::new_in(path.parent().ok_or("Missing folder")?).map_err(io)?;
+        out.seek(SeekFrom::Start(44)).map_err(io)?;
+        while offset < stop {
+            let v = self.request(
+                "audio_export",
+                &json!({"offset":offset,"stop":stop.min(i64::MAX as u64)}),
+            )?;
+            let end = v["end"].as_u64().ok_or("Missing audio length")?;
+            if end <= offset
+                || end > stop
+                || end - start > 2147483629
+                || (offset != start && end != stop)
+            {
+                return Err("Audio length changed or invalid".into());
+            }
+            stop = end;
+            let data = STANDARD
+                .decode(v["pcm"].as_str().ok_or("Missing audio")?)
+                .map_err(|e| e.to_string())?;
+            if data.is_empty() || data.len() % 2 != 0 || data.len() as u64 > 2 * (stop - offset) {
+                return Err("Invalid PCM block".into());
+            }
+            out.write_all(&data).map_err(io)?;
+            offset += data.len() as u64 / 2;
+        }
+        let bytes = ((offset - start) * 2) as u32;
+        out.rewind().map_err(io)?;
+        out.write_all(b"RIFF").map_err(io)?;
+        out.write_all(&(36 + bytes).to_le_bytes()).map_err(io)?;
+        out.write_all(b"WAVEfmt ").map_err(io)?;
+        for field in [16u32, 0x00010001, 16000, 32000, 0x00100002] {
+            out.write_all(&field.to_le_bytes()).map_err(io)?;
+        }
+        out.write_all(b"data").map_err(io)?;
+        out.write_all(&bytes.to_le_bytes()).map_err(io)?;
+        out.persist_noclobber(path).map_err(|e| e.to_string())?;
+        Ok(content(
+            json!({"path":path,"sample_rate":16000,"channels":1,"samples":offset-start,"start_ms":start/16}),
+        ))
     }
     pub fn live_call(&mut self, name: &str, a: &Value) -> Result<Vec<Value>, String> {
         let v = self.request(name, a)?;
