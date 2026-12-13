@@ -2,7 +2,8 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$1"
-test "$(git rev-parse HEAD)" = 2cdf00436027383d0c7680e79890af13ef60f935 || { echo "Unsupported Aegisub revision"; exit 1; }
+test "$(git rev-parse HEAD)" = 1069b14b002317f0b95a8eeb71dddf8325e7e060 || { echo "Unsupported Aegisub revision"; exit 1; }
+if ! grep -q autosave_lifetime src/subs_controller.h; then patch -p1 < "$here/autosave.patch"; fi
 cp "$here/kadr_bridge.cpp" src/
 if ! grep -q kadr_bridge.cpp src/meson.build; then
   sed -i "/'frame_main.cpp',/a\\    'kadr_bridge.cpp'," src/meson.build

@@ -1,6 +1,6 @@
 # PowerShell 7. Use a disposable portable profile. Only the test process is stopped.
 param(
-    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-windows-x64",
+    [string]$Bundle = "$PSScriptRoot\..\outputs\aegisub-kadr-next-windows-x64",
     [Parameter(Mandatory)][string]$Media
 )
 $ErrorActionPreference = 'Stop'
@@ -14,7 +14,7 @@ New-Item -ItemType Directory -Path $bridge -Force | Out-Null
 Copy-Item "$Bundle\Aegisub\*.dll","$Bundle\Aegisub\aegisub.exe" $root
 Copy-Item "$Bundle\Aegisub\automation" $root -Recurse
 Copy-Item "$PSScriptRoot\..\tests\demo.ass" $fixture
-Set-Content "$root\config.json" '{"App":{"Language":"en_US","First Start":false,"Auto":{"Save":false,"Save Every Seconds":2,"Backup":false,"Check For Updates":false,"Load Linked Files":0}}}' -Encoding utf8NoBOM
+Set-Content "$root\config.json" '{"Video":{"Untagged Matrix Warning":false,"No YCbCr Matrix in Script":0,"YCbCr Matrix Mismatch":0,"No LayoutRes in Script":0,"LayoutRes Mismatch":0},"App":{"Language":"en_US","First Start":false,"Auto":{"Save":false,"Save Every Seconds":2,"Backup":false,"Check For Updates":false,"Load Linked Files":0}}}' -Encoding utf8NoBOM
 # Media fixture with 17s of 440Hz audio and 1280x720 video.
 Copy-Item -LiteralPath $Media -Destination "$root\ролик.mkv"
 Write-Host "Test profile $root"
@@ -29,6 +29,8 @@ try {
         New-Call project_open @{path=$fixture}
         New-Call video_open @{path="$root\ролик.mkv"}
         New-Call audio_open @{path="$root\ролик.mkv"}
+        New-Call video_player @{action="step";frames=1;image=$true}
+        New-Call audio_waveform @{bins=64}
         New-Call audio_export @{path="$root\звук.wav"}
         New-Call audio_export @{path="$root\clip.wav";start_ms=500;end_ms=1500}
         New-Call audio_export @{path="$root\clip.wav"}
@@ -43,10 +45,12 @@ try {
         New-Call project_close
     )
     $i=0
-    $expected=@{5='new absolute';7='Unpublished';9='Unsaved';10='Destination exists'}
+    $expected=@{7='new absolute';9='Unpublished';11='Unsaved';12='Destination exists'}
     $requests | & "$Bundle\aegisub-kadr.exe" --live --bridge $bridge | ForEach-Object {
         $reply=ConvertFrom-Json $_
         $text=$reply.result.content[0].text
+        if ($i -eq 3 -and (($text|ConvertFrom-Json).frame -ne 1 -or $reply.result.content[1].mimeType -ne "image/jpeg")) { throw "Player failed" }
+        if ($i -eq 4 -and ($text|ConvertFrom-Json).peaks.Count -ne 64) { throw "Waveform failed" }
         Write-Host "$i $($reply.id) $($text.Substring(0,[Math]::Min(115,$text.Length)))"
         if ($expected.ContainsKey($i)) {
             if (!$reply.result.isError -or $text -notmatch $expected[$i]) { throw "Missing guard $i" }

@@ -6,7 +6,7 @@ prefix="$HOME/.local/opt/kadr"
 bash native/install.sh "$tree"
 if [[ ! -e "$tree/build/build.ninja" ]]; then
     meson setup "$tree/build" "$tree" --prefix="$prefix" -Dbuildtype=release \
-      -Davisynth=disabled -Dbestsource=disabled -Dvapoursynth=disabled -Dcsri=disabled -Dffms2=enabled
+      -Davisynth=disabled -Dtests=false -Denable_update_checker=false -Dcsri=disabled -Dffms2=enabled
 else
     meson configure "$tree/build" --prefix="$prefix"
 fi

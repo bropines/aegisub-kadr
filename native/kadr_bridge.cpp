@@ -44,6 +44,83 @@ void check(bool ok, const char *why) {
     throw std::runtime_error(why);
 }
 
+// The provider supplies composited BGRX rows. Match GetImage's orientation and
+// channel order. Scale in one pass into a small RGB buffer rather than building
+// an intermediate full-resolution wxImage. Do not interpret X as alpha.
+struct Tap {
+  int left, right, weight;
+};
+static Tap tap(int index, int src, int dst) {
+  // 8-bit fixed-point bilinear weights, using pixel centres.
+  const int64_t centre = ((2LL * index + 1) * src * 128) / dst - 128;
+  const auto pos = std::clamp<int64_t>(centre, 0, (src - 1LL) * 256);
+  const int first = static_cast<int>(pos >> 8);
+  return {first, std::min(first + 1, src - 1), static_cast<int>(pos & 255)};
+}
+#if defined(__GNUC__) && !defined(__clang__)
+// Windows builds can use -O0 for the editor. This loop handles every pixel.
+__attribute__((optimize("O3")))
+#endif
+static void
+scalePixels(const unsigned char *src, unsigned char *dst, const Tap *horizontal,
+            const Tap *vertical, int width, int height, int pitch) {
+  for (int y = 0; y < height; ++y) {
+    const auto v = vertical[y];
+    const auto *a = src + static_cast<int64_t>(v.left) * pitch;
+    const auto *b = src + static_cast<int64_t>(v.right) * pitch;
+    for (int x = 0; x < width; ++x) {
+      const auto h = horizontal[x];
+      for (int channel = 2; channel >= 0; --channel) {
+        const int l = h.left * 4 + channel, r = h.right * 4 + channel;
+        const int top = (256 - h.weight) * a[l] + h.weight * a[r];
+        const int bottom = (256 - h.weight) * b[l] + h.weight * b[r];
+        *dst++ = static_cast<unsigned char>(
+            ((256 - v.weight) * top + v.weight * bottom + 32768) >> 16);
+      }
+    }
+  }
+}
+
+static wxImage scaledImage(const VideoFrame &f) {
+  check(f.width > 0 && f.height > 0 && f.pitch >= 4LL * f.width &&
+            f.data.size() >= static_cast<uint64_t>(f.pitch) * f.height,
+        "Invalid frame dimensions");
+  double scale = std::min({1., 960. / f.width, 540. / f.height});
+  int w = std::max(1, int(scale * f.width)),
+      h = std::max(1, int(scale * f.height));
+  wxImage image(w, h, false);
+  check(image.IsOk(), "Cannot allocate preview image");
+  Tap horizontal[960], vertical[540];
+  for (int x = 0; x < w; ++x)
+    horizontal[x] = tap(x, f.width, w);
+  for (int y = 0; y < h; ++y)
+    vertical[y] = tap(y, f.height, h);
+  const unsigned char *src = f.data.data();
+  if (f.flipped)
+    src += static_cast<size_t>(f.height - 1) * f.pitch;
+  scalePixels(src, image.GetData(), horizontal, vertical, w, h,
+              f.flipped ? -f.pitch : f.pitch);
+  return image;
+}
+
+static std::string base64Bytes(const void *src, size_t length) {
+  std::string result(wxBase64EncodedSize(length), '\0');
+  check(wxBase64Encode(result.data(), result.size(), src, length) ==
+            result.size(),
+        "Base64 encoding failed");
+  return result;
+}
+
+static void appendImage(Json &items, wxImage img, int quality = 0) {
+  if (quality)
+    img.SetOption(wxIMAGE_OPTION_QUALITY, quality);
+  wxMemoryOutputStream out;
+  check(img.SaveFile(out, wxBITMAP_TYPE_JPEG), "Cannot encode frame");
+  items.push_back({{"type", "image"}, {"mimeType", "image/jpeg"}});
+  items.back()["data"] =
+      base64Bytes(out.GetOutputStreamBuffer()->GetBufferStart(), out.GetSize());
+}
+
 struct Bridge final : wxTimer {
   Json convert(const Json &q, bool importing) {
     auto &args = q.at("args");
@@ -60,7 +137,7 @@ struct Bridge final : wxTimer {
         fs::remove(file, ec);
       }
     } cleanup{path};
-    agi::fs::path filename(path.native());
+    agi::fs::path filename(path);
     AssFile draft;
     if (importing) {
       auto text = args.at("text").get<std::string>();
@@ -97,15 +174,13 @@ struct Bridge final : wxTimer {
   fs::path dir;
   std::string source, revision, video, audio, subtitle;
   std::string script() {
-    fs::path file(c->subsController->Filename().native());
-    return file.is_absolute() ? file.u8string() : "";
+    auto file = c->subsController->Filename();
+    return file.is_absolute() ? file.string() : "";
   }
-  std::string soundtrack() {
-    return fs::path(c->project->AudioName().native()).u8string();
-  }
+  std::string soundtrack() { return c->project->AudioName().string(); }
   bool sameFiles() {
     return subtitle == script() && audio == soundtrack() &&
-           video == fs::path(c->project->VideoName().native()).u8string();
+           video == c->project->VideoName().string();
   }
   std::vector<int> ids;
   std::unique_ptr<DialogProgress> progress;
@@ -114,7 +189,12 @@ struct Bridge final : wxTimer {
   wxStaticBitmap *view = nullptr;
   int last = -1;
   bool busy = false;
-  Bridge(agi::Context *c, fs::path dir) : c(c), dir(dir) {
+  bool playerNeedsCheck = true;
+  agi::signal::Connection onCommit;
+  steady_clock::time_point activeUntil{};
+  Bridge(agi::Context *c, fs::path dir)
+      : c(c), dir(dir), onCommit(c->ass->AddCommitListener(
+                            [this] { playerNeedsCheck = true; })) {
     if (!wxImage::FindHandler(wxBITMAP_TYPE_JPEG))
       wxImage::AddHandler(new wxJPEGHandler);
     Start(50);
@@ -161,7 +241,8 @@ struct Bridge final : wxTimer {
     revision = id;
     source = snapshot(*c->ass);
     ids = keys();
-    video = fs::path(c->project->VideoName().native()).u8string();
+    playerNeedsCheck = false;
+    video = c->project->VideoName().string();
     audio = soundtrack();
     subtitle = script();
     Json meta = {{"subtitle", subtitle},
@@ -235,23 +316,18 @@ struct Bridge final : wxTimer {
     parse(q, draft);
     renderer->LoadSubtitles(&draft);
   }
-  wxImage frame(int n, bool draw) {
-    auto f = c->videoController->GetFrame(n, true);
+  wxImage render(const VideoFrame &raw, int n) {
+    // Render at video resolution on a private copy. Compositing first preserves
+    // borders, opacity, positioning and animation in the subtitle renderer.
+    VideoFrame copy = raw;
+    renderer->DrawSubtitles(copy, c->videoController->TimeAtFrame(n) / 1000.);
+    return scaledImage(copy);
+  }
+  wxImage frame(int n, bool draw, bool live = false) {
+    auto f = c->project->VideoProvider()->GetFrame(
+        n, c->videoController->TimeAtFrame(n), !live);
     check(bool(f), "Cannot decode frame");
-    wxImage img;
-    if (draw) {
-      VideoFrame copy = *f;
-      renderer->DrawSubtitles(copy, c->videoController->TimeAtFrame(n) / 1000.);
-      img = GetImage(copy);
-    } else
-      img = GetImage(*f);
-    double scale =
-        std::min({1., 960. / img.GetWidth(), 540. / img.GetHeight()});
-    if (scale < 1)
-      img.Rescale(std::max(1, int(scale * img.GetWidth())),
-                  std::max(1, int(scale * img.GetHeight())),
-                  wxIMAGE_QUALITY_BILINEAR);
-    return img;
+    return draw ? render(*f, n) : scaledImage(*f);
   }
   void refresh() {
     int n = c->videoController->GetFrameN();
@@ -273,11 +349,56 @@ struct Bridge final : wxTimer {
     if (op == "subtitle_formats")
       return {{"read", SubtitleFormat::GetWildcards(0)},
               {"write", SubtitleFormat::GetWildcards(1)}};
+    // Snapshot reads do not modify the editor.
     if (op == "project_pull")
       return pull(q.at("id"));
-    check(!revision.empty() && q.at("revision") == revision && sameFiles() &&
-              source == snapshot(*c->ass) && ids == keys(),
+    check(!revision.empty() && q.at("revision") == revision && sameFiles(),
           "Project changed. Pull again.");
+    // Commits (including undo, redo and file replacement) invalidate the
+    // read-only player shortcut. Mutations always perform full validation.
+    if (op != "video_player" || playerNeedsCheck) {
+      check(source == snapshot(*c->ass) && ids == keys(),
+            "Project changed. Pull again.");
+      playerNeedsCheck = false;
+    }
+    if (op == "editor_undo" || op == "editor_redo") {
+      auto &subs = *c->subsController;
+      if (op == "editor_undo") {
+        check(!subs.IsUndoStackEmpty(), "Nothing to undo");
+        subs.Undo();
+      } else {
+        check(!subs.IsRedoStackEmpty(), "Nothing to redo");
+        subs.Redo();
+      }
+      revision.clear();
+      return pull(q.at("id"));
+    }
+    if (op == "audio_waveform") {
+      auto p = c->project->AudioProvider();
+      check(p, "No audio open");
+      auto mono = agi::CreateMonoDownmixAudioProvider(p);
+      int bins = std::clamp(a.value("bins", 1600), 32, 8192);
+      int64_t total = p->GetNumSampleFrames();
+      check(total > 0 && p->GetSampleRate() > 0, "Empty audio");
+      int64_t ready = p->GetDecodedSampleFrames();
+      std::vector<int16_t> buf(256);
+      Json peaks = Json::array();
+      for (int i = 0; i < bins; ++i) {
+        auto first = i * total / bins;
+        int n = (int)std::clamp<int64_t>(
+            std::min(ready, (i + 1) * total / bins) - first, 0, buf.size());
+        int peak = 0;
+        if (n > 0) {
+          mono->GetAudio(buf.data(), first, n);
+          for (int k = 0; k < n; ++k)
+            peak = std::max(peak, std::abs((int)buf[k]));
+        }
+        peaks.push_back(peak);
+      }
+      return {{"peaks", peaks},
+              {"duration_ms", total * 1000 / p->GetSampleRate()},
+              {"complete", ready >= total}};
+    }
     if (op == "project_new" || op == "project_close" || op == "project_open" ||
         op == "video_open" || op == "audio_open" || op == "project_save" ||
         op == "project_save_as") {
@@ -308,8 +429,8 @@ struct Bridge final : wxTimer {
         auto path = fs::u8path(raw).lexically_normal();
         check(path.is_absolute(), "Absolute path required. Use project_save_as "
                                   "for untitled documents.");
-        agi::fs::path file(path.native());
-        auto ext = path.extension().u8string();
+        agi::fs::path file(path);
+        auto ext = file.extension().string();
         std::transform(ext.begin(), ext.end(), ext.begin(),
                        [](unsigned char ch) { return std::tolower(ch); });
         if (op == "project_save_as" || op == "project_save") {
@@ -332,7 +453,7 @@ struct Bridge final : wxTimer {
                       ext == ".ttxt",
                   "Expected ASS, SSA, SRT or TTXT");
             project.LoadSubtitles(file, "UTF-8", false);
-            check(script() == path.u8string() && ids != keys(),
+            check(script() == file.string() && ids != keys(),
                   "Subtitle load failed or cancelled");
           } else if (op == "video_open") {
             project.LoadVideo(file);
@@ -351,18 +472,19 @@ struct Bridge final : wxTimer {
     if (op == "audio_export") {
       auto p = c->project->AudioProvider();
       check(p, "No audio. Use audio_open first.");
+      auto mono = agi::CreateMonoDownmixAudioProvider(p);
       int64_t rate = p->GetSampleRate(), start = a.at("offset").get<int64_t>();
       check(rate > 0 && rate <= 768000, "Invalid sample rate");
-      int64_t total = p->GetNumSamples() * 16000 / rate;
+      int64_t total = p->GetNumSampleFrames() * 16000 / rate;
       int64_t end = std::min(total, a.value("stop", total));
       check(start >= 0 && start < end && end - start <= 2147483629,
             "Invalid WAV range or too large. Export a shorter segment.");
       auto stop = std::min(end, start + 16000 * 15);
       auto first = start * rate / 16000, last = (stop * rate + 15999) / 16000;
-      check(last <= p->GetDecodedSamples(),
+      check(last <= p->GetDecodedSampleFrames(),
             "Audio still decoding. Retry when indexing finishes.");
       std::vector<int16_t> buf(last - first);
-      p->GetInt16MonoAudio(buf.data(), first, last - first);
+      mono->GetAudio(buf.data(), first, last - first);
       std::vector<unsigned char> data;
       data.reserve((stop - start) * 2);
       for (auto i = start; i < stop; ++i) {
@@ -378,8 +500,7 @@ struct Bridge final : wxTimer {
         data.push_back(sample & 255);
         data.push_back(sample >> 8);
       }
-      return {{"end", end},
-              {"pcm", wxBase64Encode(data.data(), data.size()).ToStdString()}};
+      return {{"end", end}, {"pcm", base64Bytes(data.data(), data.size())}};
     }
     if (op == "video_timeline") {
       auto p = c->project->VideoProvider();
@@ -403,13 +524,14 @@ struct Bridge final : wxTimer {
     if (op == "audio_silence") {
       auto p = c->project->AudioProvider();
       check(p, "No audio open");
+      auto mono = agi::CreateMonoDownmixAudioProvider(p);
       int64_t rate = p->GetSampleRate(), start = a.value("start_ms", 0),
               end = a.value("end_ms", 0);
       int threshold = a.value("threshold", 250), minms = a.value("min_ms", 150);
       check(rate > 0 && start >= 0 && end > start && end - start <= 60000 &&
                 threshold >= 0 && threshold <= 32767 && minms > 0,
             "Invalid audio range or threshold");
-      check(end * rate / 1000 <= p->GetNumSamples(),
+      check(end * rate / 1000 <= p->GetNumSampleFrames(),
             "Audio range outside track");
       std::vector<int16_t> buf(rate / 50 + 2);
       Json spans = Json::array();
@@ -417,7 +539,7 @@ struct Bridge final : wxTimer {
       for (int64_t ms = start; ms < end; ms += 20) {
         auto to = std::min(ms + 20, end);
         auto count = to * rate / 1000 - ms * rate / 1000;
-        p->GetInt16MonoAudio(buf.data(), ms * rate / 1000, count);
+        mono->GetAudio(buf.data(), ms * rate / 1000, count);
         bool silent = std::all_of(buf.begin(), buf.begin() + count, [&](int x) {
           return std::abs(x) <= threshold;
         });
@@ -498,6 +620,45 @@ struct Bridge final : wxTimer {
     auto provider = c->project->VideoProvider();
     check(provider, "No video open");
     auto &vc = *c->videoController;
+    if (op == "video_player") {
+      auto action = a.value("action", std::string("status"));
+      activeUntil = steady_clock::now() + milliseconds(450);
+      if (GetInterval() != 12)
+        Start(12);
+      int count = provider->GetFrameCount();
+      if (action == "play") {
+        if (!vc.IsPlaying())
+          vc.Play();
+      } else if (action == "pause")
+        vc.Stop();
+      else if (action == "line")
+        vc.PlayLine();
+      else if (action == "step") {
+        vc.Stop();
+        vc.JumpToFrame(std::clamp(
+            vc.GetFrameN() + std::clamp(a.value("frames", 1), -100, 100), 0,
+            count - 1));
+      } else if (action == "seek") {
+        vc.Stop();
+        vc.JumpToFrame(
+            std::clamp(vc.FrameAtTime(std::max(0, a.at("time_ms").get<int>())),
+                       0, count - 1));
+      } else
+        check(action == "status", "Unknown player action");
+      int n = vc.GetFrameN();
+      int t = vc.TimeAtFrame(n);
+      Json meta = {{"playing", vc.IsPlaying()},
+                   {"time_ms", t},
+                   {"frame", n},
+                   {"duration_ms", vc.TimeAtFrame(count)},
+                   {"frames", count}};
+      Json items = Json::array({{{"type", "text"}, {"text", meta.dump()}}});
+      if (a.value("image", false))
+        appendImage(items, frame(n, false, true), 82);
+      Json reply;
+      reply["content"] = std::move(items);
+      return reply;
+    }
     auto at = [&](int ms) {
       int n = vc.FrameAtTime(ms);
       check(ms >= 0 && n >= 0 && n < provider->GetFrameCount(),
@@ -534,32 +695,38 @@ struct Bridge final : wxTimer {
       frames.push_back(vc.GetFrameN());
     check(!frames.empty(), "Empty times");
     auto items = Json::array();
-    for (int n : frames)
-      for (bool draw : {false, true}) {
-        if (mode != "both" && draw != (mode == "ass"))
-          continue;
-        wxMemoryOutputStream out;
-        check(frame(n, draw).SaveFile(out, wxBITMAP_TYPE_JPEG),
-              "JPEG encoding failed");
-        std::vector<char> bytes(out.GetSize());
-        out.CopyTo(bytes.data(), bytes.size());
-        items.push_back({{"type", "text"},
-                         {"text", std::to_string(vc.TimeAtFrame(n)) +
-                                      (draw ? " ms draft" : " ms raw")}});
+    for (int n : frames) {
+      const int ms = vc.TimeAtFrame(n);
+      // A raw/draft pair must use the exact same decoded frame.
+      auto raw = provider->GetFrame(n, ms, true);
+      check(bool(raw), "Cannot decode frame");
+      if (mode != "ass") {
         items.push_back(
-            {{"type", "image"},
-             {"mimeType", "image/jpeg"},
-             {"data",
-              wxBase64Encode(bytes.data(), bytes.size()).ToStdString()}});
+            {{"type", "text"}, {"text", std::to_string(ms) + " ms raw"}});
+        appendImage(items, scaledImage(*raw));
       }
-    return {{"content", items}};
+      if (mode != "raw") {
+        items.push_back(
+            {{"type", "text"}, {"text", std::to_string(ms) + " ms draft"}});
+        appendImage(items, render(*raw, n));
+      }
+    }
+    Json reply;
+    reply["content"] = std::move(items);
+    return reply;
   }
   void poll() {
+    int interval =
+        (c->videoController->IsPlaying() || steady_clock::now() < activeUntil)
+            ? 12
+            : 50;
+    if (GetInterval() != interval)
+      Start(interval);
     auto req = dir / "kadr.request";
     if (!fs::exists(req)) {
       if (window) {
         if (!c->project->VideoProvider() ||
-            video != fs::path(c->project->VideoName().native()).u8string())
+            video != c->project->VideoName().string())
           close();
         else
           refresh();

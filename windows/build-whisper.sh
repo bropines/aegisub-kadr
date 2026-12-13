@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Debian 13 / WSL, x86_64 MinGW-w64 POSIX. Does not require a Windows SDK.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd)
+dest=$(realpath -m "${1:-$repo/work/whisper-win}")
+work=$(mktemp -d "$HOME/kadr-whisper.XXXXXXXX")
+echo "Whisper build directory $work"
+cd "$work"
+rev=c331e9ca30b539cb5104150cabd654b6d6cd011c
+git init -q source
+git -C source fetch -q --depth=1 https://github.com/ggml-org/whisper.cpp.git "$rev"
+git -C source checkout --detach -q "$rev"
+test "$(git -C source rev-parse HEAD)" = "$rev"
+mkdir -p package/licenses
+
+# Verify both the model and its license before producing a distributable folder.
+model=ggml-tiny-q5_1.bin
+curl -fsSL --retry 3 "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/$model" -o "package/$model"
+curl -fsSL --retry 3 https://raw.githubusercontent.com/openai/whisper/86098128c0b4f24f0e2aa2994de830614b474227/LICENSE -o package/licenses/OpenAI-Whisper.txt
+sha256sum --check <<'HASHES'
+818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7  package/ggml-tiny-q5_1.bin
+b5d65a59060e68c4ff940e1eddfa6f94b2d68fdf58ed7f4dd57721c997e35e9d  package/licenses/OpenAI-Whisper.txt
+HASHES
+
+cp source/LICENSE package/licenses/whisper.cpp.txt
+sed -n '/^This software is available as a choice of the following licenses/,$p' source/examples/miniaudio.h > package/licenses/miniaudio.txt
+test -s package/licenses/miniaudio.txt
+cp /usr/share/doc/mingw-w64-common/copyright package/licenses/mingw-w64.txt
+cp /usr/share/doc/gcc-mingw-w64-x86-64-posix/copyright package/licenses/gcc-runtime.txt
+cp "$repo/docs/whisper.md" package/README-Whisper.md
+cmake -S source -B win -G Ninja -DCMAKE_SYSTEM_NAME=Windows \
+  -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix \
+  -DCMAKE_CXX_COMPILER=x86_64-w64-mingw32-g++-posix \
+  -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres \
+  -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++ -Wl,--no-insert-timestamp" \
+  -DCMAKE_BUILD_TYPE=Release -DWHISPER_BUILD_TESTS=OFF -DGGML_NATIVE=OFF \
+  -DGGML_OPENMP=OFF -DBUILD_SHARED_LIBS=OFF -DGGML_AVX2=OFF \
+  -DGGML_AVX=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF -DGGML_SSE42=OFF -DGGML_BMI2=OFF
+cmake --build win --target whisper-cli -j"${JOBS:-4}"
+x86_64-w64-mingw32-strip -o package/whisper-cli.exe win/bin/whisper-cli.exe
+x86_64-w64-mingw32-objdump -p package/whisper-cli.exe | awk '/DLL Name:/{ print tolower($3) }' > dependencies.txt
+test -s dependencies.txt
+if grep -Ev '^(advapi32|kernel32|msvcrt)\.dll$' dependencies.txt; then
+    echo 'Unexpected DLL dependency' >&2
+    exit 1
+fi
+(cd package && sha256sum whisper-cli.exe "$model" > SHA256SUMS)
+mkdir -p "$dest"
+cp -r package/. "$dest/"
+(cd "$dest" && sha256sum --check SHA256SUMS)
+echo "Whisper package $dest"
+echo "Test audio $(wslpath -w "$work/source/samples/jfk.wav")"

@@ -1,15 +1,15 @@
 # Kadr Live
 
-Нативный модуль встраивается в Aegisub во время сборки. Он обслуживает один редактор и один сервер MCP на каталог обмена. При запуске без KADR_BRIDGE модуль выключен. Для режима Live не нужен Lua-макрос Kadr. Обычная сборка Aegisub с одним макросом поддерживает ручной обмен.
+Нативный модуль встраивается в Aegisub во время сборки. Он обслуживает один редактор и последовательные обращения MCP на каталог обмена. При запуске без KADR_BRIDGE модуль выключен. Для режима Live не нужен Lua-макрос Kadr. Обычная сборка Aegisub с одним макросом поддерживает ручной обмен.
 
 ## Сборка для Debian 13 / WSL2 x86_64
 
-Нужны Rust с Cargo и зависимости редактора. Проверено на фиксированной ревизии архивной ветки feature. Используйте отдельную рабочую копию Aegisub с полной историей Git для генерации номера сборки.
+Нужны Rust с Cargo и зависимости редактора. Сборка закреплена на ревизии 1069b14b0 ветки master TypesettingTools. Используйте отдельную рабочую копию Aegisub с полной историей Git для генерации номера сборки.
 
 ~~~bash
 sudo apt-get install meson ninja-build build-essential git pkg-config libwxgtk3.2-dev libass-dev libasound2-dev libffms2-dev intltool libboost-filesystem-dev libboost-locale-dev libboost-regex-dev libboost-thread-dev libboost-chrono-dev libboost-system-dev libboost-date-time-dev libboost-iostreams-dev libxxhash-dev nasm desktop-file-utils fonts-dejavu-core nlohmann-json3-dev
-git clone https://github.com/arch1t3cht/Aegisub.git ~/kadr-aegisub
-git -C ~/kadr-aegisub checkout 2cdf00436027383d0c7680e79890af13ef60f935
+git clone https://github.com/TypesettingTools/Aegisub.git ~/kadr-aegisub
+git -C ~/kadr-aegisub checkout 1069b14b002317f0b95a8eeb71dddf8325e7e060
 bash native/build-linux.sh ~/kadr-aegisub
 ~/.local/opt/kadr/bin/aegisub-kadr-editor
 ~~~

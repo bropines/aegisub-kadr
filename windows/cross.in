@@ -11,4 +11,4 @@ cpu='x86_64'
 endian='little'
 [built-in options]
 c_args=['-I@WORK@/mingw64/include','-I@WORK@/luajit/src']
-cpp_args=['-I@WORK@/mingw64/include','-I@WORK@/luajit/src','-I@WORK@/mingw64/include/wx-3.2','-I@WORK@/mingw64/lib/wx/include/msw-unicode-3.2','-DWXUSINGDLL','-D__WXMSW__','-D_UNICODE','-DBOOST_ALL_DYN_LINK','-DBOOST_USE_WINDOWS_H','-D_WIN32_WINNT=0x0602','-Wno-deprecated-declarations','-O0']
+cpp_args=['-I@WORK@/mingw64/include','-I@WORK@/luajit/src','-I@WORK@/mingw64/include/wx-3.2','-I@WORK@/mingw64/lib/wx/include/msw-unicode-3.2','-DWXUSINGDLL','-D__WXMSW__','-D_UNICODE','-DBOOST_ALL_DYN_LINK','-DBOOST_USE_WINDOWS_H','-D_WIN32_WINNT=0x0A00','-Wno-deprecated-declarations','-O0']

@@ -3,13 +3,13 @@
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 scripts="$repo/windows"
-dest="$repo/outputs/aegisub-kadr-windows-x64"
+dest="$repo/outputs/aegisub-kadr-next-windows-x64"
 work=$(mktemp -d "$HOME/ak-win.XXXXXXXX")
 echo "Building under $work"
 cd "$work"
 mkdir pkg out
-git clone --quiet https://github.com/arch1t3cht/Aegisub.git a
-git -C a checkout -q 2cdf00436027383d0c7680e79890af13ef60f935
+git clone --quiet https://github.com/TypesettingTools/Aegisub.git a
+git -C a checkout -q 1069b14b002317f0b95a8eeb71dddf8325e7e060
 bash "$repo/native/install.sh" "$work/a"
 git clone --quiet https://github.com/LuaJIT/LuaJIT.git luajit
 git -C luajit checkout -q b82d612fe6d4d9901e63cb9fb9d7ddd201b03180
@@ -32,9 +32,7 @@ for h in Windows Shlobj Shellapi DbgHelp Winver; do
 done
 sed "s|@WORK@|$work|g" "$scripts/cross.in" > cross
 sed "s|@WORK@|$work|g" "$scripts/mingw.patch" | patch -d a -p1
-sed -i '1i #!/bin/bash' a/tools/version.sh
-chmod +x a/tools/version.sh
-meson setup b a --cross-file cross --buildtype=plain
+meson setup b a --cross-file cross --buildtype=plain -Denable_update_checker=false
 ninja -C b -j8
 x86_64-w64-mingw32-strip -o out/aegisub.exe b/aegisub.exe
 for f in libstdc++-6.dll libgcc_s_seh-1.dll; do
@@ -65,3 +63,6 @@ cp windows/*.cmd windows/START.md "$dest/"
 cp automation/kadr.lua "$dest/Automation/"
 cp gui/README.md "$dest/GUI.md"
 cp gui/NOTICE.txt "$dest/NOTICE-json.txt"
+cargo build --manifest-path studio/Cargo.toml --release --locked --target x86_64-pc-windows-gnu
+cp "$CARGO_TARGET_DIR/x86_64-pc-windows-gnu/release/kadr-studio.exe" "$dest/"
+bash windows/build-whisper.sh "$dest"

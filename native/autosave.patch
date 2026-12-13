@@ -1,0 +1,88 @@
+diff --git a/libaegisub/common/io.cpp b/libaegisub/common/io.cpp
+index 415c210..e7138af 100644
+--- a/libaegisub/common/io.cpp
++++ b/libaegisub/common/io.cpp
+@@ -68,6 +68,8 @@ Save::~Save() noexcept(false) {
+ 		return;
+ 	}
+ 
++    static_cast<std::ofstream&>(*fp).close();
++    if (!*fp) throw IOFatal("Failed writing " + file_name.string());
+ 	fp.reset(); // Need to close before rename on Windows to unlock the file
+ 	for (int i = 0; i < 10; ++i) {
+ 		try {
+diff --git a/src/subs_controller.cpp b/src/subs_controller.cpp
+index d747c48..fa5cff4 100644
+--- a/src/subs_controller.cpp
++++ b/src/subs_controller.cpp
+@@ -1,3 +1,5 @@
++#include <ctime>
++#include <cstdio>
+ // Copyright (c) 2013, Thomas Goyne <plorkyeran@aegisub.org>
+ //
+ // Permission to use, copy, modify, and distribute this software for any
+@@ -156,6 +158,7 @@ SubsController::SubsController(agi::Context *context)
+ }
+ 
+ SubsController::~SubsController() {
++    autosave_lifetime.reset();
+ 	// Make sure there are no autosaves in progress
+ 	autosave_queue->Sync([]{ });
+ }
+@@ -265,10 +268,12 @@ void SubsController::AutoSave() {
+ 		name = from_wx(_("Untitled"));
+ 
+ 	autosaved_commit_id = commit_id;
+-	auto frame = context->frame;
++	auto guard = std::weak_ptr<int>(autosave_lifetime);
++	int revision = commit_id;
+ 	auto subs_copy = new AssFile(*context->ass);
+-	autosave_queue->Async([subs_copy, name, directory, frame] {
++	autosave_queue->Async([this, subs_copy, name, directory, guard, revision] {
+ 		wxString msg;
++		bool saved = false;
+ 		std::unique_ptr<AssFile> subs(subs_copy);
+ 
+ 		try {
+@@ -276,17 +281,25 @@ void SubsController::AutoSave() {
+ 			auto path = directory /  agi::format("%s.%s.AUTOSAVE.ass", name.string(),
+ 			                                     agi::util::strftime("%Y-%m-%d-%H-%M-%S"));
+ 			SubtitleFormat::GetWriter(path)->WriteFile(subs.get(), path, 0);
++			saved = true;
++			std::fprintf(stderr, "[%lld] Autosave completed: %s\n", (long long)std::time(nullptr), path.string().c_str());
+ 			msg = fmt_tl("File backup saved as \"%s\".", path);
+ 		}
+ 		catch (const agi::Exception& err) {
+-			msg = _("Exception when attempting to autosave file: ") + to_wx(err.GetMessage());
++			std::fprintf(stderr, "[%lld] Autosave failed: %s\n", (long long)std::time(nullptr), err.GetMessage().c_str());
++			msg = to_wx("Exception when attempting to autosave file: " + err.GetMessage());
+ 		}
+ 		catch (...) {
+-			msg = _("Unhandled exception when attempting to autosave file.");
++			std::fprintf(stderr, "[%lld] Unknown autosave error\n", (long long)std::time(nullptr));
++			msg = "Unhandled exception when attempting to autosave file.";
+ 		}
+ 
+-		agi::dispatch::Main().Async([frame, msg] {
+-			frame->StatusTimeout(msg);
++		std::fflush(stderr);
++		agi::dispatch::Main().Async([this, guard, revision, saved, msg] {
++			if (guard.expired()) return;
++			if (!saved && autosaved_commit_id == revision && saved_commit_id != revision)
++				autosaved_commit_id = -1;
++			context->frame->StatusTimeout(msg);
+ 		});
+ 	});
+ }
+diff --git a/src/subs_controller.h b/src/subs_controller.h
+index c8cf9b9..a26241e 100644
+--- a/src/subs_controller.h
++++ b/src/subs_controller.h
+@@ -59,6 +59,7 @@ class SubsController : private agi::signal::ConnectionScope {
+ 
+ 	/// Queue which autosaves are performed on
+ 	std::unique_ptr<agi::dispatch::Queue> autosave_queue;
++    std::shared_ptr<int> autosave_lifetime = std::make_shared<int>(0);
+ 
+ 	/// A new file has been opened (filename)
+ 	agi::signal::Signal<agi::fs::path> FileOpen;

@@ -13,6 +13,10 @@ pub fn tools() -> Vec<Value> {
     let file = json!({"type":"object","properties":{"path":path},"required":["path"],"additionalProperties":false});
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
     vec![
+        json!({"name":"editor_undo","description":"Undo the last change in Aegisub itself and refresh the snapshot. Ask before changing user edits.","inputSchema":empty}),
+        json!({"name":"editor_redo","description":"Redo the last undone editor change and refresh the snapshot.","inputSchema":empty}),
+        json!({"name":"video_player","description":"Control playback with audio, preview the selected line, step by frames, or get the current rendered image and time.","inputSchema":{"type":"object","properties":{"action":{"enum":["status","play","pause","line","seek","step"]},"time_ms":time,"frames":{"type":"integer","minimum":-100,"maximum":100},"image":{"type":"boolean"}},"additionalProperties":false}}),
+        json!({"name":"audio_waveform","description":"Sample approximate absolute PCM peaks (0..32768) across the soundtrack. Returns duration_ms and decoding status.","inputSchema":{"type":"object","properties":{"bins":{"type":"integer","minimum":32,"maximum":8192}},"additionalProperties":false}}),
         json!({"name":"project_open","description":"Open UTF-8 ASS/SSA/SRT/TTXT in Aegisub and pull. Keeps current media. Refuses unsaved edits.","inputSchema":file}),
         json!({"name":"project_new","description":"Start blank subtitles keeping current media. Refuses unsaved edits.","inputSchema":empty}),
         json!({"name":"project_close","description":"Close subtitles and media, leave editor open. Refuses unsaved edits.","inputSchema":empty}),
@@ -92,7 +96,11 @@ impl Project {
                 }
                 return Err("Aegisub timeout. Check editor state before retrying.".into());
             }
-            std::thread::sleep(Duration::from_millis(25));
+            std::thread::sleep(Duration::from_millis(if op == "video_player" {
+                5
+            } else {
+                25
+            }));
         }
     }
     pub fn export_wav(&self, a: &Value) -> Result<Vec<Value>, String> {
@@ -171,12 +179,12 @@ impl Project {
         ))
     }
     pub fn live_call(&mut self, name: &str, a: &Value) -> Result<Vec<Value>, String> {
-        let v = self.request(name, a)?;
-        if name == "video_frames" {
-            return v["content"]
-                .as_array()
-                .cloned()
-                .ok_or("Missing frames".into());
+        let mut v = self.request(name, a)?;
+        if name == "video_frames" || name == "video_player" {
+            return match v["content"].take() {
+                Value::Array(items) => Ok(items),
+                _ => Err("Missing frames".into()),
+            };
         }
         if name == "project_preview" {
             self.preview = v["enabled"] == true;
