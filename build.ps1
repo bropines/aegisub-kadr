@@ -13,7 +13,7 @@ try {
         if ($LASTEXITCODE) { throw 'cargo test failed' }
         & cargo build --release
         if ($LASTEXITCODE) { throw 'cargo build failed' }
-        $command = (Resolve-Path .\target\release\kadr.exe).Path
+        $command = (Resolve-Path .\target\release\aegisub-kadr.exe).Path
         $parameters = @('--bridge',$Bridge)
         & "$PSScriptRoot\smoke.ps1"
     } else {
@@ -21,7 +21,7 @@ try {
         if ($LASTEXITCODE) { throw "WSL build failed in $Distro" }
         $linuxRoot = (& wsl.exe -d $Distro --exec pwd | Select-Object -Last 1).Trim()
         $command = 'wsl.exe'
-        $parameters = @('-d',$Distro,'--exec',"$linuxRoot/target/release/kadr",'--bridge',$Bridge)
+        $parameters = @('-d',$Distro,'--exec',"$linuxRoot/target/release/aegisub-kadr",'--bridge',$Bridge)
         & "$PSScriptRoot\smoke.ps1" -Wsl -Distro $Distro
     }
     if ($InstallPlugin) {
@@ -34,7 +34,7 @@ try {
         Copy-Item -LiteralPath .\automation\kadr.lua -Destination $dest
         Write-Host "Installed $dest. Restart Aegisub."
     }
-    $toml = "[mcp_servers.kadr]" + [Environment]::NewLine + "command = " + (ConvertTo-Json -InputObject $command -Compress) + [Environment]::NewLine + "args = " + (ConvertTo-Json -InputObject $parameters -Compress)
+    $toml = "[mcp_servers.aegisub-kadr]" + [Environment]::NewLine + "command = " + (ConvertTo-Json -InputObject $command -Compress) + [Environment]::NewLine + "args = " + (ConvertTo-Json -InputObject $parameters -Compress)
     [IO.File]::WriteAllText("$PSScriptRoot\kadr.toml",$toml,[Text.UTF8Encoding]::new($false))
     Write-Host $toml
 } finally {

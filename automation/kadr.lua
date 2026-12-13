@@ -2,7 +2,7 @@
 script_name = "Kadr MCP"
 script_description = "Обмен субтитрами и позицией видео с Kadr"
 script_author = "Kadr"
-script_version = "0.2.0"
+script_version = "0.3.0"
 
 local style_format = "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding"
 local event_format = "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text"

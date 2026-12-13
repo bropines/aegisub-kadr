@@ -1,8 +1,8 @@
-name: Build Kadr
+name: Build aegisub-kadr
 on:
   workflow_dispatch:
   push:
-    paths: ['src/**', 'automation/**', 'Cargo.toml', 'smoke.ps1', '.github/workflows/build.yml']
+    paths: ['gui/**', 'native/**', 'windows/**', 'tests/**', 'src/**', 'automation/**', 'Cargo.toml', 'smoke.ps1', '.github/workflows/build.yml']
 permissions:
   contents: read
 jobs:
@@ -16,9 +16,9 @@ jobs:
         run: .\smoke.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: kadr-windows
+          name: aegisub-kadr-windows-server
           path: |
-            target/release/kadr.exe
+            target/release/aegisub-kadr.exe
             automation/kadr.lua
             README.md
             smoke.ps1
@@ -32,9 +32,9 @@ jobs:
       - run: lua5.1 tests/bridge.lua
       - uses: actions/upload-artifact@v4
         with:
-          name: kadr-linux
+          name: aegisub-kadr-linux-server
           path: |
-            target/release/kadr
+            target/release/aegisub-kadr
             automation/kadr.lua
             README.md
             Cargo.lock

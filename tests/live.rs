@@ -10,7 +10,7 @@ use std::{
 #[ignore = "requires isolated Aegisub with KADR_TEST_BRIDGE"]
 fn live_editor() {
     let bridge = std::env::var("KADR_TEST_BRIDGE").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kadr"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aegisub-kadr"))
         .args(["--live", "--bridge", &bridge])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

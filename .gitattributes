@@ -1,3 +1,6 @@
 *.sh text eol=lf
 *.lua text eol=lf
 *.rs text eol=lf
+
+*.cmd text eol=crlf
+*.patch -text -diff

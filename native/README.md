@@ -11,7 +11,7 @@ sudo apt-get install meson ninja-build build-essential git pkg-config libwxgtk3.
 git clone https://github.com/arch1t3cht/Aegisub.git ~/kadr-aegisub
 git -C ~/kadr-aegisub checkout 2cdf00436027383d0c7680e79890af13ef60f935
 bash native/build-linux.sh ~/kadr-aegisub
-~/.local/opt/kadr/bin/kadr-aegisub
+~/.local/opt/kadr/bin/aegisub-kadr-editor
 ~~~
 
 Скрипт копирует мост в дерево исходников Aegisub, добавляет его в Meson и связывает время жизни с главным окном. Бинарники и данные устанавливаются в ~/.local/opt/kadr. Запускайте kadr-aegisub, чтобы задать каталог обмена и пути к библиотекам. В WSLg файлы Windows открываются через /mnt/c, /mnt/d и т. д. Шрифты берутся из Linux.
@@ -19,9 +19,9 @@ bash native/build-linux.sh ~/kadr-aegisub
 Для Codex в Windows укажите имя своего дистрибутива и абсолютные пути в Linux. Ниже пример для qtbuild с домашней папкой /root.
 
 ~~~toml
-[mcp_servers.kadr]
+[mcp_servers.aegisub-kadr]
 command = "wsl.exe"
-args = ["-d", "qtbuild", "--exec", "/root/.local/opt/kadr/bin/kadr", "--live", "--bridge", "/root/.local/state/kadr/bridge"]
+args = ["-d", "qtbuild", "--exec", "/root/.local/opt/kadr/bin/aegisub-kadr", "--live", "--bridge", "/root/.local/state/kadr/bridge"]
 ~~~
 
 Каталог обмена должен быть приватным. Запись в него даёт управление открытыми субтитрами. Не используйте общие каталоги и не запускайте два экземпляра редактора на одном каталоге. При открытом модальном окне запросы ожидают закрытия диалога. После тайм-аута проверьте состояние проекта до повтора операции.

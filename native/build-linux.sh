@@ -17,6 +17,6 @@ for library in "$tree"/build/subprojects/{hunspell*/src/hunspell/libhunspell,uch
     if [[ -f "$library" ]]; then install -m755 "$library" "$prefix/lib/"; fi
 done
 bash build.sh
-install -m755 target/release/kadr "$prefix/bin/kadr"
-install -m755 native/run.sh "$prefix/bin/kadr-aegisub"
+install -m755 target/release/aegisub-kadr "$prefix/bin/aegisub-kadr"
+install -m755 native/run.sh "$prefix/bin/aegisub-kadr-editor"
 mkdir -p -m700 "$HOME/.local/state/kadr/bridge"

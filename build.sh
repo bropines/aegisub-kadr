@@ -7,4 +7,4 @@ export CARGO_TARGET_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/kadr-build"
 cargo test
 cargo build --release
 mkdir -p target/release
-install -m 755 "$CARGO_TARGET_DIR/release/kadr" target/release/kadr
+install -m 755 "$CARGO_TARGET_DIR/release/aegisub-kadr" target/release/aegisub-kadr

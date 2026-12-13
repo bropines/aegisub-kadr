@@ -1,6 +1,14 @@
-# Kadr • Aegisub + MCP
+# aegisub-kadr
 
 Kadr предоставляет агенту MCP по stdio для перевода, оформления и анализа кадров. В режиме [Live](native/README.md) специальная сборка Aegisub открывает доступ к плееру, видеопровайдеру и предпросмотру черновика. Для обычной сборки доступен ручной обмен через Lua. Анализ изображений делает мультимодальная модель клиента.
+
+## Windows x64
+
+**[Как запустить aegisub-kadr](windows/START.md)** · [Панель диагностики](gui/README.md) · [Нативный мост](native/README.md)
+
+Для своей сборки Aegisub используйте Install-Lua.cmd и Start-Lua.cmd. Для прямого управления запустите aegisub-kadr-gui.exe из полного комплекта и откройте через него портативный редактор. У комплектного редактора отдельный профиль. Панель запускает собственный MCP-процесс. В Live доступно 75 инструментов, в Lua — 66.
+
+Для сборки сервера и панели из WSL используйте Rust с целью x86_64-pc-windows-gnu, MinGW-w64 и nlohmann-json3-dev. Полная экспериментальная кросс-сборка из Debian 13 запускается командой bash windows/build.sh. Нужны также Meson, Ninja, Git, GCC 14 MinGW POSIX, nasm, gettext, patch, curl, zstd, 7zip и системные инструменты сборки Aegisub. Сценарий скачивает фиксированные версии исходников и пакетов, применяет патч в отдельной копии и проверяет импорты DLL. Для библиотек C++ используйте ту же версию MinGW, которой собирали программу. Сборка GUI выполняется отдельно через bash gui/build.sh. Windows-архивы создаются командой bash windows/package.sh после сборки.
 
 ## Ручной режим для Windows через WSL
 
@@ -19,9 +27,9 @@ Kadr предоставляет агенту MCP по stdio для перево�
 Архив содержит исходники. При недоступности PowerShell скриптов можно собрать из WSL командой `bash build.sh`, положить automation/kadr.lua в ?user/automation/autoload и использовать следующую секцию Codex на Windows. Замените дистрибутив и оба пути на свои.
 
 ```toml
-[mcp_servers.kadr]
+[mcp_servers.aegisub-kadr]
 command = "wsl.exe"
-args = ["-d", "qtbuild", "--exec", "/mnt/c/Tools/Kadr/target/release/kadr", "--bridge", "/mnt/c/Users/USERNAME/AppData/Roaming/Aegisub"]
+args = ["-d", "qtbuild", "--exec", "/mnt/c/Tools/Kadr/target/release/aegisub-kadr", "--bridge", "/mnt/c/Users/USERNAME/AppData/Roaming/Aegisub"]
 ```
 
 Для сборки в GitHub Actions предусмотрен workflow Build Kadr. Он запускает тесты, на Windows проверяет stdio и публикует артефакты только внутри вашего запуска Actions. Сам архив ничего не загружает на GitHub.

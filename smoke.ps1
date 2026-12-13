@@ -1,7 +1,7 @@
 # Windows PowerShell 5.1. Run .\smoke.ps1 or .\smoke.ps1 -Wsl after a release build.
 [CmdletBinding()]
 param(
-    [string]$Server = 'target\release\kadr.exe',
+    [string]$Server = 'target\release\aegisub-kadr.exe',
     [switch]$Wsl,
     [ValidatePattern('^[a-zA-Z0-9._-]+$')][string]$Distro = 'qtbuild',
     [switch]$ExternalFFmpeg
@@ -49,7 +49,7 @@ $start.RedirectStandardOutput = $true
 $start.StandardOutputEncoding = $encoding
 if ($Wsl) {
     $start.FileName = 'wsl.exe'
-    $start.Arguments = "-d $Distro --exec ./target/release/kadr --bridge $bridge"
+    $start.Arguments = "-d $Distro --exec ./target/release/aegisub-kadr --bridge $bridge"
 } else {
     if (![IO.Path]::IsPathRooted($Server)) { $Server = Join-Path $PSScriptRoot $Server }
     $start.FileName = (Resolve-Path -LiteralPath $Server).Path

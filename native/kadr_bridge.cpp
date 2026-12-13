@@ -1,6 +1,8 @@
 #include "ass_attachment.h"
 #include "subtitle_format.h"
+#include <libaegisub/audio/provider.h>
 #include <wx/dialog.h>
+#include <wx/fontenum.h>
 #include <wx/imagjpeg.h>
 // Compiled into Aegisub. Only the GUI thread accesses editor objects.
 #include "ass_dialogue.h"
@@ -135,11 +137,15 @@ struct Bridge final : wxTimer {
     return result;
   }
   Json pull(std::string id) {
-    close();
+    if (!revision.empty() && source == snapshot(*c->ass) && ids == keys() &&
+        video == fs::path(c->project->VideoName().native()).u8string())
+      id = revision;
+    else
+      close();
     revision = id;
     source = snapshot(*c->ass);
     ids = keys();
-    video = c->project->VideoName().string();
+    video = fs::path(c->project->VideoName().native()).u8string();
     Json meta = {
         {"revision", id}, {"video", video}, {"selection", Json::array()}};
     int n = 0;
@@ -248,9 +254,85 @@ struct Bridge final : wxTimer {
     if (op == "project_pull")
       return pull(q.at("id"));
     check(!revision.empty() && q.at("revision") == revision &&
-              video == c->project->VideoName().string() &&
+              video == fs::path(c->project->VideoName().native()).u8string() &&
               source == snapshot(*c->ass) && ids == keys(),
           "Project changed. Pull again.");
+    if (op == "video_timeline") {
+      auto p = c->project->VideoProvider();
+      check(p, "No video open");
+      int start = a.value("offset", 0), limit = a.value("limit", 1000),
+          count = p->GetFrameCount();
+      check(start >= 0 && start < count && limit > 0 && limit <= 10000,
+            "Invalid frame range");
+      Json times = Json::array(), keys = Json::array();
+      int stop = start + std::min(limit, count - start);
+      for (int n = start; n < stop; ++n)
+        times.push_back(c->videoController->TimeAtFrame(n));
+      for (int n : c->project->Keyframes())
+        if (n >= start && n < stop)
+          keys.push_back(n);
+      return {{"frame_count", count},
+              {"offset", start},
+              {"keyframes", keys},
+              {"timecodes_ms", times}};
+    }
+    if (op == "audio_silence") {
+      auto p = c->project->AudioProvider();
+      check(p, "No audio open");
+      int64_t rate = p->GetSampleRate(), start = a.value("start_ms", 0),
+              end = a.value("end_ms", 0);
+      int threshold = a.value("threshold", 250), minms = a.value("min_ms", 150);
+      check(rate > 0 && start >= 0 && end > start && end - start <= 60000 &&
+                threshold >= 0 && threshold <= 32767 && minms > 0,
+            "Invalid audio range or threshold");
+      check(end * rate / 1000 <= p->GetNumSamples(),
+            "Audio range outside track");
+      std::vector<int16_t> buf(rate / 50 + 2);
+      Json spans = Json::array();
+      int64_t first = -1;
+      for (int64_t ms = start; ms < end; ms += 20) {
+        auto to = std::min(ms + 20, end);
+        auto count = to * rate / 1000 - ms * rate / 1000;
+        p->GetInt16MonoAudio(buf.data(), ms * rate / 1000, count);
+        bool silent = std::all_of(buf.begin(), buf.begin() + count, [&](int x) {
+          return std::abs(x) <= threshold;
+        });
+        if (silent && first < 0)
+          first = ms;
+        if (first >= 0 && (!silent || to == end)) {
+          auto last = silent ? to : ms;
+          if (last - first >= minms)
+            spans.push_back({first, last});
+          first = -1;
+        }
+      }
+      return {{"silences", spans}, {"resolution_ms", 20}};
+    }
+    if (op == "font_list") {
+      auto faces = wxFontEnumerator::GetFacenames();
+      Json fonts = Json::array();
+      auto filter =
+          wxString::FromUTF8(a.value("contains", std::string{})).Lower();
+      for (auto &face : faces)
+        if (filter.empty() || face.Lower().Contains(filter))
+          fonts.push_back(face.ToStdString(wxConvUTF8));
+      return {{"fonts", fonts}};
+    }
+    if (op == "project_select") {
+      Selection sel;
+      AssDialogue *active = nullptr;
+      size_t n = 0;
+      auto requested = a.at("ids").get<std::set<size_t>>();
+      for (auto &row : c->ass->Events)
+        if (requested.count(++n)) {
+          sel.insert(&row);
+          if (!active)
+            active = &row;
+        }
+      check(active && sel.size() == requested.size(), "Invalid source row IDs");
+      c->selectionController->SetSelectionAndActive(std::move(sel), active);
+      return {{"selection", requested}};
+    }
     if (op == "subtitle_import" || op == "subtitle_export")
       return convert(q, op == "subtitle_import");
     if (op == "project_publish") {
@@ -350,7 +432,7 @@ struct Bridge final : wxTimer {
     if (!fs::exists(req)) {
       if (window) {
         if (!c->project->VideoProvider() ||
-            video != c->project->VideoName().string())
+            video != fs::path(c->project->VideoName().native()).u8string())
           close();
         else
           refresh();

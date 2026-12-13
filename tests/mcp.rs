@@ -20,7 +20,7 @@ fn stdio_round_trip() {
     image::RgbImage::from_pixel(32, 16, image::Rgb([200, 40, 10]))
         .save(path("kadr-frame.bmp"))
         .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kadr"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aegisub-kadr"))
         .arg("--bridge")
         .arg(dir.path())
         .stdin(Stdio::piped())
@@ -67,6 +67,21 @@ fn stdio_round_trip() {
         res["content"].clone()
     };
     call("project_pull", json!({}), false);
+    call(
+        "edit_find_replace",
+        json!({"find":"Hello","replace":"Text"}),
+        false,
+    );
+    call("timing_shift", json!({"offset_ms":50}), false);
+    call("project_undo", json!({}), false);
+    call("project_redo", json!({}), false);
+    let page = call("ass_read", json!({}), false);
+    let page: Value = serde_json::from_str(page[0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(page["lines"][0]["start_ms"], 50);
+    assert_eq!(page["lines"][0]["segments"][0], "Text");
+    call("qc_check", json!({}), false);
+    call("project_discard", json!({}), false);
+    call("project_redo", json!({}), true);
     let crop = call(
         "image_region",
         json!({"x":2,"y":3,"width":6,"height":4,"zoom":3}),
